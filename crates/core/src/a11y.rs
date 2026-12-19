@@ -287,7 +287,7 @@ fn count(it: impl Iterator<Item = bool>) -> u32 {
 
 fn lang_ok(v: &str) -> bool {
     let primary = v.trim().split(['-', '_']).next().unwrap_or("");
-    !primary.is_empty() && crate::codes::valid_hreflang(primary)
+    (2..=3).contains(&primary.len()) && primary.chars().all(|c| c.is_ascii_alphabetic())
 }
 
 fn run(p: &Page, id: &str) -> u32 {
@@ -564,6 +564,14 @@ mod tests {
 
     fn failing(html: &str) -> Vec<&'static str> {
         check(&Dom::parse(html)).into_iter().map(|(i, _)| RULES[i as usize].id).collect()
+    }
+
+    #[test]
+    fn lang_accepts_three_letter_primary_subtags_but_not_words() {
+        let bad = |html: &str| failing(html).contains(&"html-lang-valid");
+        assert!(!bad("<html lang=fil><body></body></html>"));
+        assert!(!bad("<html lang=yue-HK><body></body></html>"));
+        assert!(bad("<html lang=english><body></body></html>"));
     }
 
     #[test]
