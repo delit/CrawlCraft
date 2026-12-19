@@ -244,15 +244,44 @@ const REQUIRED_ATTRS: &[(&str, &[&str])] = &[
 struct Page<'a> {
     dom: &'a Dom,
     ids: HashMap<&'a str, u32>,
+    first_id: HashMap<&'a str, usize>,
+    /// Per node: whether text is somewhere below it (script and style left out).
+    text_below: Vec<bool>,
+    /// Per node: whether an image with alt text, or an svg with a label or title, is below it.
+    image_below: Vec<bool>,
 }
 
 impl Page<'_> {
     fn new(dom: &Dom) -> Page<'_> {
         let mut ids: HashMap<&str, u32> = HashMap::new();
-        for id in dom.elements().filter_map(|e| dom.attr(e, "id")) {
+        let mut first_id: HashMap<&str, usize> = HashMap::new();
+        for (e, id) in dom.elements().filter_map(|e| dom.attr(e, "id").map(|id| (e, id))) {
             *ids.entry(id).or_default() += 1;
+            first_id.entry(id).or_insert(e);
         }
-        Page { dom, ids }
+        // Parents come before their children, so one pass from the end folds each subtree into its parent.
+        let n = dom.nodes.len();
+        let (mut text_below, mut image_below, mut title_below) = (vec![false; n], vec![false; n], vec![false; n]);
+        let labelled = |d: usize, a: &str| dom.attr(d, a).is_some_and(|v| !v.trim().is_empty());
+        for i in (1..n).rev() {
+            let node = &dom.nodes[i];
+            let t = node.tag.as_str();
+            let parent = node.parent;
+            if matches!(t, "script" | "style") {
+                text_below[i] = false;
+            }
+            if parent == 0 {
+                continue;
+            }
+            if !matches!(t, "script" | "style") {
+                text_below[parent] |= text_below[i] || (t.is_empty() && !crate::html::collapse(&node.text).is_empty());
+            }
+            let image = (t == "img" || t == "area" || (t == "input" && dom.attr(i, "type") == Some("image"))) && labelled(i, "alt")
+                || (t == "svg" && (labelled(i, "aria-label") || title_below[i]));
+            image_below[parent] |= image || image_below[i];
+            title_below[parent] |= t == "title" || title_below[i];
+        }
+        Page { dom, ids, first_id, text_below, image_below }
     }
 
     fn attr(&self, n: usize, a: &str) -> Option<&str> {
@@ -285,7 +314,7 @@ impl Page<'_> {
 
     fn labelledby(&self, n: usize) -> bool {
         self.attr(n, "aria-labelledby").is_some_and(|v| {
-            v.split_whitespace().any(|id| self.dom.elements().find(|&e| self.dom.attr(e, "id") == Some(id)).is_some_and(|e| !self.dom.text_of(e).is_empty()))
+            v.split_whitespace().any(|id| self.first_id.get(id).is_some_and(|&e| self.text_below[e]))
         })
     }
 
@@ -293,13 +322,9 @@ impl Page<'_> {
     fn named(&self, n: usize) -> bool {
         self.has_text_attr(n, "aria-label")
             || self.labelledby(n)
-            || !self.dom.text_of(n).is_empty()
+            || self.text_below[n]
             || self.has_text_attr(n, "title")
-            || self.dom.descendants(n).into_iter().any(|d| {
-                let t = self.dom.nodes[d].tag.as_str();
-                (t == "img" || t == "area" || (t == "input" && self.attr(d, "type") == Some("image"))) && self.has_text_attr(d, "alt")
-                    || (t == "svg" && (self.has_text_attr(d, "aria-label") || self.dom.descendants(d).into_iter().any(|x| self.dom.nodes[x].tag == "title")))
-            })
+            || self.image_below[n]
     }
 
     fn role(&self, n: usize) -> Option<&str> {
@@ -744,6 +769,25 @@ mod tests {
 
     fn failing(html: &str) -> Vec<&'static str> {
         check(&Dom::parse(html)).violations.into_iter().map(|(i, _)| RULES[i as usize].id).collect()
+    }
+
+    #[test]
+    fn deeply_nested_unnamed_links_are_checked_in_bounded_time() {
+        let html = format!("<html><body>{}</body></html>", "<a href=/x>".repeat(20_000));
+        let start = std::time::Instant::now();
+        let failed = failing(&html);
+        assert!(failed.contains(&"link-name"));
+        assert!(start.elapsed().as_secs() < 20);
+    }
+
+    #[test]
+    fn names_come_from_text_labelledby_and_images_inside() {
+        let html = "<html lang=en><body><span id=l>Go</span><a href=/a aria-labelledby=l></a><a href=/b>t</a>\
+            <a href=/c><img src=i alt=x></a><a href=/d><svg><title>t</title></svg></a><a href=/e><script>x</script></a></body></html>";
+        let dom = Dom::parse(html);
+        let p = Page::new(&dom);
+        let named: Vec<bool> = dom.by_tag("a").map(|a| p.named(a)).collect();
+        assert_eq!(named, [true, true, true, true, false]);
     }
 
     #[test]
