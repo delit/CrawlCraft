@@ -88,21 +88,21 @@ impl Tools for Crawler {
             tool(
                 "crawl_start",
                 "Start a crawl",
-                "Forget the current results and crawl a site from this URL, in the background.",
+                "Forget the current results and crawl a site from this URL, in the background. Fails while a crawl is running: stop it first.",
                 object(json!({"url": string("The URL to start from.")}), &["url"]),
                 Effect::Replaces,
             ),
             tool(
                 "crawl_list",
                 "Crawl a list of URLs",
-                "Forget the current results and crawl only these URLs (list mode).",
+                "Forget the current results and crawl only these URLs (list mode). Fails while a crawl is running: stop it first.",
                 object(json!({"urls": urls_prop("The URLs to crawl.")}), &["urls"]),
                 Effect::Replaces,
             ),
             tool(
                 "crawl_sitemap_list",
                 "Crawl the URLs in a sitemap",
-                "Forget the current results, download this XML sitemap (or sitemap index) and crawl only the URLs it lists.",
+                "Forget the current results, download this XML sitemap (or sitemap index) and crawl only the URLs it lists. Fails while a crawl is running: stop it first.",
                 object(json!({"url": string("The sitemap's URL.")}), &["url"]),
                 Effect::Replaces,
             ),
@@ -177,24 +177,25 @@ impl Tools for Crawler {
             tool(
                 "crawl_open",
                 "Open a saved crawl",
-                "Replace the current results with a crawl saved earlier (.crawlcraft), with its configuration.",
+                "Replace the current results with a crawl saved earlier (.crawlcraft), with its configuration. Fails while a crawl is running: stop it first.",
                 object(json!({"path": path_prop(Access::Read)}), &["path"]),
                 Effect::Replaces,
             ),
             tool(
                 "crawl_library",
                 "Use a crawl library folder",
-                "A crawl library is a folder of saved crawls with an index (the CrawlCraft window keeps one; Settings › Storage Mode shows where). `list` shows its crawls; `save` saves the current crawl under `id` (a new id when left out); `open` replaces the results with crawl `id`; `rename`, `keep`, `unkeep` and `delete` change crawl `id`. The folder must be inside the allowed folders.",
+                "A crawl library is a folder of saved crawls with an index (the CrawlCraft window keeps one; Settings › Storage Mode shows where). `list` shows its crawls; `save` saves the current crawl under `id` (a new id when left out); `open` replaces the results with crawl `id` (fails while a crawl is running: stop it first); `rename`, `keep`, `unkeep` and `delete` change crawl `id`; `purge` deletes the crawls last saved more than `days` days ago, except those kept. The folder must be inside the allowed folders.",
                 object(
                     json!({
-                        "action": {"type": "string", "enum": ["list", "save", "open", "rename", "keep", "unkeep", "delete"], "description": "What to do."},
+                        "action": {"type": "string", "enum": ["list", "save", "open", "rename", "keep", "unkeep", "delete", "purge"], "description": "What to do."},
                         "folder": string("The library folder."),
                         "id": string("The crawl's id, as `list` shows it."),
-                        "name": string("The new name, for `rename`.")
+                        "name": string("The new name, for `rename`."),
+                        "days": {"type": "integer", "minimum": 1, "description": "The age in days, for `purge`."}
                     }),
                     &["action", "folder"],
                 ),
-                Effect::Files,
+                Effect::Replaces,
             ),
             tool(
                 "structured_data",
@@ -238,7 +239,7 @@ impl Tools for Crawler {
             tool(
                 "config_set",
                 "Change the configuration",
-                "Change crawl settings: give the keys to change, with the names and shapes `config_get` shows. Crawl settings take effect on the next crawl; report settings (thresholds, the ignore switches, the non-descriptive anchor list, the duplicate checks, the segments) re-run the analysis of the loaded results at once.",
+                "Change crawl settings: give the keys to change, with the names and shapes `config_get` shows. Keys left out of an object keep their values; `issue_changes` is the exception and is replaced whole. Crawl settings take effect on the next crawl; report settings (thresholds, the ignore switches, the non-descriptive anchor list, the duplicate checks, the segments) re-run the analysis of the loaded results at once.",
                 object(json!({"settings": {"type": "object", "description": "The settings to change."}}), &["settings"]),
                 Effect::Edits,
             ),
@@ -257,7 +258,19 @@ impl Tools for Crawler {
                 Effect::Files,
             ),
             tool("overview", "Crawl overview", "The crawl's totals and every tab and filter with how many URLs it shows.", none(), Effect::ReadOnly),
-            tool("issues", "Issues", "The problems the crawl found, each with its type, priority and how many URLs have it.", none(), Effect::ReadOnly),
+            tool(
+                "issues",
+                "Issues",
+                "The problems the crawl found, each with its type, priority and how many URLs have it. To disable one or give it another type or priority, set `issue_changes` with `config_set`: an object from an issue's `key` to {disabled, kind: \"Issue\" | \"Warning\" | \"Opportunity\", priority: \"High\" | \"Medium\" | \"Low\"}. It replaces the earlier changes.",
+                object(
+                    json!({
+                        "all": {"type": "boolean", "description": "Every issue checked for, also those not found or disabled (default false)."},
+                        "help": {"type": "boolean", "description": "Also say what each issue means and how to fix it (default false)."},
+                    }),
+                    &[],
+                ),
+                Effect::ReadOnly,
+            ),
             tool(
                 "rows",
                 "A tab's URLs",
@@ -307,6 +320,40 @@ impl Tools for Crawler {
                 "Export a tab",
                 "Write a tab and filter's rows to a CSV file.",
                 object(json!({"tab": tab_prop(), "filter": filter_prop(), "path": path_prop(Access::Write)}), &["tab", "path"]),
+                Effect::Files,
+            ),
+            tool(
+                "export_rows",
+                "Export some rows",
+                "Write the rows of the given URLs to a CSV file, with the columns of a tab and filter.",
+                object(
+                    json!({"tab": tab_prop(), "filter": filter_prop(), "urls": urls_prop("The URLs."), "path": path_prop(Access::Write)}),
+                    &["tab", "urls", "path"],
+                ),
+                Effect::Files,
+            ),
+            tool(
+                "export_list",
+                "Export in upload order",
+                "List mode: write the uploaded URLs to a CSV file in the order they were given, with the Internal tab's columns.",
+                object(json!({"path": path_prop(Access::Write)}), &["path"]),
+                Effect::Files,
+            ),
+            tool(
+                "export_segments",
+                "Export the segments",
+                "Write a view of the Segments tab to a CSV file.",
+                object(
+                    json!({"view": {"type": "string", "enum": segment_views(), "description": "Which view (default: overview)."}, "path": path_prop(Access::Write)}),
+                    &["path"],
+                ),
+                Effect::Files,
+            ),
+            tool(
+                "export_language_errors",
+                "Export the spelling and grammar errors",
+                "Write the spelling and grammar errors of every page (or of the given ones) to a CSV file.",
+                object(json!({"urls": urls_prop("Only these pages (default: every page)."), "path": path_prop(Access::Write)}), &["path"]),
                 Effect::Files,
             ),
             tool(
@@ -420,12 +467,39 @@ impl Tools for Crawler {
     }
 }
 
+/// Writes `changes` into `target`: objects merge key by key, and any other value replaces.
+fn merge_settings(target: &mut Value, changes: &Value) {
+    match (target, changes) {
+        (Value::Object(t), Value::Object(c)) => {
+            for (k, v) in c {
+                match t.get_mut(k) {
+                    Some(slot) => merge_settings(slot, v),
+                    None => {
+                        t.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        (target, changes) => *target = changes.clone(),
+    }
+}
+
 fn str_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key).and_then(Value::as_str)
 }
 
 fn urls_arg(args: &Value) -> Vec<String> {
     args.get("urls").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
+}
+
+/// The URLs given, or every crawled one.
+fn urls_or_all(s: &Session, args: &Value) -> Vec<String> {
+    let urls = urls_arg(args);
+    if urls.is_empty() { s.with_data(|d| d.records.iter().map(|r| r.address.clone()).collect()) } else { urls }
+}
+
+fn view_arg(args: &Value) -> Result<View, String> {
+    str_arg(args, "view").map_or(Ok(View::default()), |v| View::from_id(v).ok_or_else(|| format!("There is no view `{v}`")))
 }
 
 fn tab_arg(args: &Value) -> Result<TabId, String> {
@@ -438,15 +512,37 @@ const CRAWLING: &[&str] = &["crawl_start", "crawl_list", "crawl_sitemap_list", "
 /// Commands that replace the settings from a file.
 const LOADS_SETTINGS: &[&str] = &["config_load", "crawl_open", "crawl_library"];
 
+/// The Archive Website, Markdown and Custom JavaScript switches, each with whether it is on and its folder.
+fn saving_switches(c: &CrawlConfig) -> [(&'static str, bool, &String); 3] {
+    [
+        ("Archive Website", c.render.archive, &c.render.archive_folder),
+        ("Markdown", c.markdown.save, &c.markdown.folder),
+        ("Custom JavaScript", !c.snippets.is_empty(), &c.snippet_folder),
+    ]
+}
+
+/// A note for each saving switch that is on with no folder chosen, where nothing would be saved.
+fn unsaved_note(c: &CrawlConfig) -> Option<String> {
+    let notes: Vec<String> = saving_switches(c)
+        .into_iter()
+        .filter(|(_, on, folder)| *on && folder.trim().is_empty())
+        .map(|(what, ..)| format!("{what} is on but no folder is chosen, so nothing is saved until one is chosen."))
+        .collect();
+    (!notes.is_empty()).then(|| notes.join(" "))
+}
+
+/// Adds a note about saving to a command's reply.
+fn with_note(reply: Value, note: Option<String>) -> Value {
+    match note {
+        Some(note) => Value::String(format!("{}\n{note}", reply.as_str().unwrap_or_default())),
+        None => reply,
+    }
+}
+
 impl Crawler {
     /// Refuses settings that would save pages outside the write folders.
     fn saving_allowed(&self, c: &CrawlConfig) -> Result<(), String> {
-        let folders = [
-            ("Archive Website", c.render.archive, &c.render.archive_folder),
-            ("Markdown", c.markdown.save, &c.markdown.folder),
-            ("Custom JavaScript", !c.snippets.is_empty(), &c.snippet_folder),
-        ];
-        for (what, on, folder) in folders {
+        for (what, on, folder) in saving_switches(c) {
             if on && !folder.trim().is_empty() {
                 self.roots.check(Path::new(folder), Access::Write).map_err(|e| format!("{what} can't save there: {e}"))?;
             }
@@ -500,7 +596,8 @@ impl Crawler {
                 let kind = if args["action"] == true { SnippetKind::Action } else { SnippetKind::Extraction };
                 let snippet = Snippet { kind, code: text("code").into(), ..Snippet::default() };
                 let t = crawlcraft_engine::snippets::try_snippet(&s.config(), &snippet, text("url"));
-                let console: Vec<Value> = t.console.iter().map(|c| json!({"level": c.level, "text": c.text})).collect();
+                let console: Vec<Value> =
+                    t.console.iter().map(|c| json!({"level": c.level, "text": c.text, "count": c.occurrences(), "stack": c.stack, "url": c.url})).collect();
                 Ok(json!({"values": t.values, "error": t.error, "would_save": t.would_save, "console": console}))
             }
             "crawl_clear" => command(s, Command::Clear),
@@ -537,6 +634,11 @@ impl Crawler {
                     }
                     "keep" | "unkeep" => command(&mut self.session, Command::LibraryKeep { dir, id: id()?, keep: action == "keep" }),
                     "delete" => command(&mut self.session, Command::LibraryDelete { dir, id: id()? }),
+                    "purge" => {
+                        let days = args.get("days").and_then(Value::as_u64).and_then(|d| u32::try_from(d).ok()).filter(|d| *d > 0);
+                        let days = days.ok_or("`purge` needs `days`, 1 or more")?;
+                        command(&mut self.session, Command::LibraryPurge { dir, days, except: None })
+                    }
                     other => Err(format!("There is no library action `{other}`")),
                 }
             }
@@ -550,7 +652,12 @@ impl Crawler {
                     if current.get(k).is_none() {
                         return Err(format!("There is no setting `{k}`; `config_get` lists them."));
                     }
-                    current[k] = v.clone();
+                    // `issue_changes` is a set of keys, so it is given whole; the other settings merge.
+                    if k == "issue_changes" {
+                        current[k] = v.clone();
+                    } else {
+                        merge_settings(&mut current[k], v);
+                    }
                 }
                 let c = CrawlConfig::from_json(&current.to_string()).map_err(|e| format!("Those settings don't fit: {e}"))?;
                 // Passwords and the app's own settings never come through here.
@@ -562,6 +669,9 @@ impl Crawler {
                 if let Some((i, e)) = segments::problem(&c.segments, &segments::basis(&c)) {
                     return Err(format!("Segment {} can't be used: {e}. `segment_fields` lists what rules can be about.", i + 1));
                 }
+                if let Some(key) = issues::unknown(&c.issue_changes) {
+                    return Err(format!("There is no issue `{key}`; `issues` with `all` lists their keys."));
+                }
                 if let Some((i, e)) = snippets::problem(&c.snippets) {
                     return Err(format!("Snippet {}: {e}", i + 1));
                 }
@@ -572,16 +682,21 @@ impl Crawler {
                     return Err("`snippets` run only while pages are rendered: set `render.mode` to \"JavaScript\" too.".into());
                 }
                 self.saving_allowed(&c)?;
-                command(&mut self.session, Command::SetConfig(Box::new(c)))
+                let note = unsaved_note(&c);
+                let saved = command(&mut self.session, Command::SetConfig(Box::new(c)))?;
+                Ok(with_note(saved, note))
             }
             "config_load" => {
                 let path = self.path(args, Access::Read)?;
                 // Checked before it's loaded. A file that isn't a profile is left to the command to
                 // report.
+                let mut note = None;
                 if let Some(c) = std::fs::read_to_string(&path).ok().and_then(|t| CrawlConfig::from_json(&t).ok()) {
                     self.saving_allowed(&c)?;
+                    note = unsaved_note(&c);
                 }
-                command(&mut self.session, Command::LoadConfig(path))
+                let loaded = command(&mut self.session, Command::LoadConfig(path))?;
+                Ok(with_note(loaded, note))
             }
             "config_save" => {
                 let path = self.path(args, Access::Write)?;
@@ -602,16 +717,13 @@ impl Crawler {
                 }))
             }
             "segments" => {
-                let view = match str_arg(args, "view") {
-                    Some(v) => View::from_id(v).ok_or_else(|| format!("There is no view `{v}`"))?,
-                    None => View::default(),
-                };
-                let th = s.config().thresholds;
+                let view = view_arg(args)?;
+                let config = s.config();
                 let a = s.analysis();
                 if a.segments.is_empty() {
                     return Err("There are no segments; add them with `config_set`.".into());
                 }
-                let t = s.with_data(|d| crawlcraft_engine::segments::table(&d.records, &a, &th, view));
+                let t = s.with_data(|d| crawlcraft_engine::segments::table(&d.records, &a, &config, view));
                 Ok(json!({"columns": t.headers, "rows": t.rows}))
             }
             "segments_show" => {
@@ -628,12 +740,20 @@ impl Crawler {
                 Ok(json!({"fields": fields, "operators": Op::ALL}))
             }
             "issues" => {
-                let th = s.config().thresholds;
+                let every = args.get("all").and_then(Value::as_bool).unwrap_or(false);
                 let counts = s.filter_counts();
-                let list: Vec<Value> = issues::list(&counts, &th)
-                    .into_iter()
-                    .map(|i| json!({"issue": i.name, "type": i.kind.label(), "priority": i.priority.label(), "urls": i.urls, "percent": i.percent, "tab": i.tab.id()}))
-                    .collect();
+                let found = if every { issues::all(&counts, &s.config()) } else { issues::list(&counts, &s.config()) };
+                let explain = args.get("help").and_then(Value::as_bool).unwrap_or(false);
+                let line = |i: issues::Issue| {
+                    let mut v = json!({"issue": i.name, "key": i.key(), "type": i.kind.label(), "priority": i.priority.label(), "disabled": i.disabled, "urls": i.urls, "percent": i.percent, "tab": i.tab.id()});
+                    if let Some(h) = issues::help(&i.key()).filter(|_| explain) {
+                        v["about"] = h.about.into();
+                        v["fix"] = h.fix.into();
+                        v["link"] = h.link.into();
+                    }
+                    v
+                };
+                let list: Vec<Value> = found.into_iter().map(line).collect();
                 Ok(Value::Array(list))
             }
             "rows" => {
@@ -643,21 +763,24 @@ impl Crawler {
                 let filter = filter_arg(args, tab, &a, &th)?;
                 let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
                 let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(DEFAULT_ROWS).min(MAX_ROWS) as usize;
+                let columns = tab.columns_in(filter, &a);
                 Ok(s.with_data(|d| {
                     let total = export::shown(d, &a, &th, tab, filter).count();
-                    let rows: Vec<Vec<String>> = export::shown(d, &a, &th, tab, filter).skip(offset).take(limit).map(|r| export::cells(r, tab, &a)).collect();
-                    json!({"columns": export::headers(tab, &a), "total": total, "offset": offset, "rows": rows})
+                    let rows: Vec<Vec<String>> =
+                        export::shown(d, &a, &th, tab, filter).skip(offset).take(limit).map(|r| export::cells(r, &columns, &a)).collect();
+                    json!({"columns": export::headers(&columns, &a), "total": total, "offset": offset, "rows": rows})
                 }))
             }
             "url" => {
                 let tab = tab_arg(args)?;
                 let url = str_arg(args, "url").unwrap_or_default();
                 let a = s.analysis();
+                let columns = tab.every_column(&a);
                 s.with_data(|d| {
                     let r = d.get(url).ok_or_else(|| format!("{url} isn't in the crawl"))?;
                     // In the table's column order, which a JSON object would lose.
                     let fields: Vec<Value> =
-                        export::headers(tab, &a).into_iter().zip(export::cells(r, tab, &a)).map(|(h, v)| json!({"column": h, "value": v})).collect();
+                        export::headers(&columns, &a).into_iter().zip(export::cells(r, &columns, &a)).map(|(h, v)| json!({"column": h, "value": v})).collect();
                     Ok(json!({"url": url, "tab": tab.id(), "fields": fields}))
                 })
             }
@@ -684,8 +807,12 @@ impl Crawler {
             "language_errors" => language_errors(s, args),
             "language_check" => {
                 let msg = command(s, Command::CheckLanguage(urls_arg(args)))?;
-                while s.language_progress().is_some() {
+                let deadline = Instant::now() + Duration::from_secs(MAX_WAIT);
+                while s.language_progress().is_some() && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(50));
+                }
+                if s.language_progress().is_some() {
+                    return Ok(json!(format!("Still checking after {MAX_WAIT} seconds; `language_errors` shows what is found so far")));
                 }
                 Ok(msg)
             }
@@ -705,13 +832,30 @@ impl Crawler {
                 let path = self.path(args, Access::Write)?;
                 command(&mut self.session, Command::ExportCsv { tab, filter, path })
             }
+            "export_rows" => {
+                let tab = tab_arg(args)?;
+                let filter = filter_arg(args, tab, &s.analysis(), &s.config().thresholds)?;
+                let path = self.path(args, Access::Write)?;
+                command(&mut self.session, Command::ExportRows { tab, filter, urls: urls_arg(args), path })
+            }
+            "export_list" => {
+                let path = self.path(args, Access::Write)?;
+                command(&mut self.session, Command::ExportList(path))
+            }
+            "export_segments" => {
+                let view = view_arg(args)?;
+                let path = self.path(args, Access::Write)?;
+                command(&mut self.session, Command::ExportSegments(view, path))
+            }
+            "export_language_errors" => {
+                let urls = urls_or_all(s, args);
+                let path = self.path(args, Access::Write)?;
+                command(&mut self.session, Command::ExportLanguageErrors { urls, path })
+            }
             "export_links" => {
                 let id = str_arg(args, "table").unwrap_or_default();
                 let table = LinkTable::ALL.into_iter().find(|t| t.id() == id).ok_or_else(|| format!("There is no link table `{id}`"))?;
-                let mut urls = urls_arg(args);
-                if urls.is_empty() {
-                    urls = s.with_data(|d| d.records.iter().map(|r| r.address.clone()).collect());
-                }
+                let urls = urls_or_all(s, args);
                 let path = self.path(args, Access::Write)?;
                 command(
                     &mut self.session,

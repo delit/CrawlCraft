@@ -1,7 +1,7 @@
 //! What each segment holds: the Segments side tab's tables and the Segments Overview report.
 
 use crawlcraft_core::tabs::NON_INDEXABLE_REASONS;
-use crawlcraft_core::{Analysis, Indexability, PageRecord, Thresholds, tabs::holds};
+use crawlcraft_core::{Analysis, CrawlConfig, Indexability, PageRecord, tabs::holds};
 
 use crawlcraft_core::segments::Pick;
 
@@ -21,8 +21,8 @@ pub enum View {
 }
 
 const ISSUE_COLUMNS: [&str; 6] = ["Issues", "Warnings", "Opportunities", "High", "Medium", "Low"];
-const RESPONSES: [&str; 6] = ["Success (2xx)", "Redirection (3xx)", "Client Error (4xx)", "Server Error (5xx)", "No Response", "Blocked by robots.txt"];
-const DEPTHS: [&str; 11] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10+"];
+pub const RESPONSES: [&str; 6] = ["Success (2xx)", "Redirection (3xx)", "Client Error (4xx)", "Server Error (5xx)", "No Response", "Blocked by robots.txt"];
+pub const DEPTHS: [&str; 11] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10+"];
 
 impl View {
     pub const ALL: [View; 5] = [View::Overview, View::Issues, View::IndexabilityStatus, View::ResponseCodes, View::CrawlDepth];
@@ -113,22 +113,16 @@ impl Row {
             Indexability::NonIndexable => self.non_indexable += 1,
             Indexability::Unknown => {}
         }
-        for (n, reason) in self.statuses.iter_mut().zip(NON_INDEXABLE_REASONS) {
-            *n += usize::from(r.indexability_status.split(',').any(|s| s == reason));
+        for i in reasons(r) {
+            self.statuses[i] += 1;
         }
-        let response = match r.status_code {
-            _ if r.blocked_by_robots || r.robots_disallowed => Some(5),
-            0 => Some(4),
-            200..=299 => Some(0),
-            300..=399 => Some(1),
-            400..=499 => Some(2),
-            500.. => Some(3),
-            _ => None,
-        };
-        if let Some(i) = response {
+        if let Some(i) = status_bucket(r) {
             self.responses[i] += 1;
         }
-        self.depths[(r.crawl_depth as usize).min(10)] += 1;
+        if r.blocked_by_robots || r.robots_disallowed {
+            self.responses[5] += 1;
+        }
+        self.depths[depth(r)] += 1;
         let mut has = [false; 6];
         for (kind, priority) in found.iter().filter_map(|&i| rules.get(i)) {
             for i in slots(*kind, *priority) {
@@ -139,6 +133,35 @@ impl Row {
             *n += 1;
         }
     }
+}
+
+/// The [`NON_INDEXABLE_REASONS`] of a URL, by position.
+pub(crate) fn reasons(r: &PageRecord) -> impl Iterator<Item = usize> + '_ {
+    (0..NON_INDEXABLE_REASONS.len()).filter(|&i| r.indexability_status.split(',').any(|s| s == NON_INDEXABLE_REASONS[i]))
+}
+
+/// Where a URL counts among [`RESPONSES`].
+pub(crate) fn response(r: &PageRecord) -> Option<usize> {
+    if r.blocked_by_robots || r.robots_disallowed { Some(5) } else { status_bucket(r) }
+}
+
+/// Where a URL's status counts among [`RESPONSES`], as the Response Codes tab counts it, whether or
+/// not robots.txt blocked the URL.
+fn status_bucket(r: &PageRecord) -> Option<usize> {
+    match r.status_code {
+        0 if r.blocked_by_robots => None,
+        0 => Some(4),
+        200..=299 => Some(0),
+        300..=399 => Some(1),
+        400..=499 => Some(2),
+        500.. => Some(3),
+        _ => None,
+    }
+}
+
+/// Where a URL counts among [`DEPTHS`].
+pub(crate) fn depth(r: &PageRecord) -> usize {
+    (r.crawl_depth as usize).min(DEPTHS.len() - 1)
 }
 
 /// Where an issue counts among [`ISSUE_COLUMNS`].
@@ -158,11 +181,12 @@ fn slots(kind: IssueKind, priority: Priority) -> [usize; 2] {
 
 /// A row for all internal URLs, one for those in no segment, then one for each segment; nothing
 /// when no segments are set up.
-pub fn rows(records: &[PageRecord], a: &Analysis, th: &Thresholds) -> Vec<Row> {
+pub fn rows(records: &[PageRecord], a: &Analysis, config: &CrawlConfig) -> Vec<Row> {
     if a.segments.is_empty() {
         return Vec::new();
     }
-    let rules: Vec<_> = issues::rules().collect();
+    let th = &config.thresholds;
+    let rules = issues::rules(&config.issue_changes);
     let kinds: Vec<(IssueKind, Priority)> = rules.iter().map(|r| (r.2, r.3)).collect();
     let named = |name: &str| Row { name: name.into(), ..Row::default() };
     let mut rows = vec![named(Pick::ALL_NAME), named(Pick::NONE_NAME)];
@@ -192,10 +216,10 @@ pub fn rows(records: &[PageRecord], a: &Analysis, th: &Thresholds) -> Vec<Row> {
 }
 
 /// The table `view` shows, as the report writes it.
-pub fn table(records: &[PageRecord], a: &Analysis, th: &Thresholds, view: View) -> crate::reports::Table {
+pub fn table(records: &[PageRecord], a: &Analysis, config: &CrawlConfig, view: View) -> crate::reports::Table {
     crate::reports::Table {
         headers: ["Segment", "URLs"].into_iter().chain(view.columns()).map(str::to_string).collect(),
-        rows: rows(records, a, th).iter().map(|r| r.cells(view)).collect(),
+        rows: rows(records, a, config).iter().map(|r| r.cells(view)).collect(),
     }
 }
 
@@ -204,6 +228,7 @@ mod tests {
     use super::*;
     use crawlcraft_core::query::Rule;
     use crawlcraft_core::segments::Segment;
+    use crawlcraft_core::{ContentKind, FilterId, Resp, TabId};
 
     #[test]
     fn each_segment_counts_its_own_urls_and_issues() {
@@ -216,15 +241,31 @@ mod tests {
         };
         let records = [page("blog/a", ""), page("blog/b", ""), page("about", "A fine title for this page")];
         let blog = Segment { groups: vec![vec![Rule { value: "/blog/".into(), ..Rule::default() }]], ..Segment::new("Blog".into(), 0) };
-        let a = Analysis::default().with_segments(&records, &[blog], &Thresholds::default());
-        let rows = rows(&records, &a, &Thresholds::default());
+        let a = Analysis::default().with_segments(&records, &[blog], &CrawlConfig::default().thresholds);
+        let rows = rows(&records, &a, &CrawlConfig::default());
         let urls: Vec<usize> = rows.iter().map(|r| r.urls).collect();
         assert_eq!(urls, [3, 1, 2], "all, unsegmented, the blog");
         assert_eq!(rows[2].affected[0], 2, "both blog pages miss a title");
         assert!(rows[2].kinds[0] >= 1 && rows[2].kinds[0] > rows[1].kinds[0]);
         for view in View::ALL {
-            let t = table(&records, &a, &Thresholds::default(), view);
+            let t = table(&records, &a, &CrawlConfig::default(), view);
             assert!(t.rows.iter().all(|r| r.len() == t.headers.len()), "{view:?}");
         }
+    }
+
+    #[test]
+    fn a_page_blocked_by_robots_counts_by_its_status_as_well() {
+        let page = PageRecord { status_code: 200, kind: ContentKind::Html, robots_disallowed: true, ..PageRecord::new("https://s/private".into(), true, 1) };
+        let image =
+            PageRecord { status_code: 200, kind: ContentKind::Image, robots_disallowed: true, ..PageRecord::new("https://s/img/logo.png".into(), true, 1) };
+        let records = [page, image];
+        let site = Segment { groups: vec![vec![Rule { value: "/".into(), ..Rule::default() }]], ..Segment::new("Site".into(), 0) };
+        let config = CrawlConfig::default();
+        let a = Analysis::default().with_segments(&records, &[site], &config.thresholds);
+        let rows = rows(&records, &a, &config);
+        let on_tab = |k: Resp| records.iter().filter(|r| holds(TabId::ResponseCodes, FilterId::Response(None, k), r, &a, &config.thresholds)).count();
+        assert_eq!(rows[0].responses[0], on_tab(Resp::Success), "a disallowed 200 is a success, as on the tab");
+        assert_eq!(rows[0].responses[5], on_tab(Resp::Blocked), "and is blocked by robots.txt too");
+        assert_eq!(on_tab(Resp::BlockedResource), 1, "only the disallowed image is a blocked resource");
     }
 }

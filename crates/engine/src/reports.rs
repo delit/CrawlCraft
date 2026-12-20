@@ -5,15 +5,17 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 
+use crawlcraft_core::a11y::{self, Outcome};
+use crawlcraft_core::columns::{Many, Part};
 use crawlcraft_core::crosspage::{HreflangCheck, hreflang_checks};
 use crawlcraft_core::pagespeed::{Audit, PageSpeed, Row, Saved};
 use crawlcraft_core::structured::{Finding, Problem, Severity};
-use crawlcraft_core::tabs::Column;
-use crawlcraft_core::{Analysis, FilterId, Indexability, LinkKind, PageRecord, TabId, Thresholds};
+use crawlcraft_core::tabs::{Column, near_pairs};
+use crawlcraft_core::{Analysis, AnalysisOptions, CrawlConfig, Duplicate, FilterId, Indexability, LinkKind, PageRecord, TabId, Thresholds};
 
-use crate::export::{field, shown};
+use crate::export::{BOM, field, shown};
 use crate::overview::FilterCounts;
-use crate::session::CrawlData;
+use crate::session::{CrawlData, replace_file};
 
 /// One report of the Reports menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -239,9 +241,177 @@ impl Table {
     }
 }
 
+/// A table of the lower window, for the pages it's shown for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DetailTable {
+    BlockedResources,
+    AllResources,
+    Headers,
+    Cookies,
+    Console,
+    Duplicates,
+    StructuredData,
+    Accessibility,
+}
+
+impl DetailTable {
+    /// A file name for it.
+    pub fn id(self) -> &'static str {
+        match self {
+            DetailTable::BlockedResources => "blocked_resources",
+            DetailTable::AllResources => "all_resources",
+            DetailTable::Headers => "http_headers",
+            DetailTable::Cookies => "cookies",
+            DetailTable::Console => "chrome_console_log",
+            DetailTable::Duplicates => "duplicates",
+            DetailTable::StructuredData => "structured_data_details",
+            DetailTable::Accessibility => "accessibility_details",
+        }
+    }
+
+    pub fn build(self, d: &CrawlData, options: &AnalysisOptions, urls: &[String]) -> Table {
+        let pages = || urls.iter().filter_map(|u| d.get(u));
+        match self {
+            DetailTable::BlockedResources | DetailTable::AllResources => {
+                Table { rows: pages().flat_map(|r| page_resources(r, self == DetailTable::AllResources).rows).collect(), ..Table::new(&RESOURCE_HEADERS) }
+            }
+            DetailTable::Headers => headers_of(pages()),
+            DetailTable::Cookies => cookies_of(pages()),
+            DetailTable::Console => console_of(pages(), false),
+            DetailTable::Duplicates => duplicates(d, options, urls, usize::MAX),
+            DetailTable::StructuredData => structured_items(d, |r| urls.contains(&r.address)),
+            DetailTable::Accessibility => accessibility_of(&pages().collect::<Vec<_>>()),
+        }
+    }
+}
+
+/// What these pages break of the accessibility rules, or what a person has to check, and where.
+fn accessibility_of(pages: &[&PageRecord]) -> Table {
+    let mut t = Table::new(&["Address", "Result", "Issue", "Guidelines", "Impact", "Location on Page", "Elements Not Listed", "Help"]);
+    for (outcome, rules) in a11y::outcomes(pages.iter().copied()).into_iter().filter(|(o, _)| matches!(o, Outcome::Fail | Outcome::Incomplete)) {
+        for i in rules {
+            let rule = &a11y::RULES[usize::from(i)];
+            t.rows.extend(a11y::places(pages.iter().copied(), outcome, i, usize::MAX).into_iter().map(|p| {
+                let more = if p.more > 0 { p.more.to_string() } else { String::new() };
+                let [label, level, impact] = [rule.label, rule.level.label(), rule.impact.label()].map(str::to_string);
+                vec![p.address, outcome.label().into(), label, level, impact, p.selector.unwrap_or_default(), more, rule.help()]
+            }));
+        }
+    }
+    t
+}
+
+/// A page's request headers, or its response headers after its status.
+pub fn page_headers(r: &PageRecord, response: bool) -> Vec<(String, String)> {
+    if !response {
+        return r.request_headers.to_vec();
+    }
+    let shown = r.shown_headers();
+    let status = [("Status".into(), r.status.clone()), ("Status Code".into(), r.status_code.to_string())];
+    status.into_iter().filter(|_| !shown.is_empty()).chain(shown.iter().cloned()).collect()
+}
+
+fn headers_of<'a>(pages: impl Iterator<Item = &'a PageRecord>) -> Table {
+    let mut t = Table::new(&["Address", "Message", "Header Name", "Header Value"]);
+    for r in pages {
+        for (response, message) in [(false, "Request"), (true, "Response")] {
+            t.rows.extend(page_headers(r, response).into_iter().map(|(name, value)| vec![r.address.clone(), message.into(), name, value]));
+        }
+    }
+    t
+}
+
+/// The column names of [`cookies_of`], in English.
+pub const COOKIE_HEADERS: [&str; 9] = ["Address", "Cookie Name", "Cookie Value", "Domain", "Path", "Expiry", "Secure", "HttpOnly", "SameSite"];
+
+/// The cookies the responses of these pages set.
+pub fn cookies_of<'a>(pages: impl IntoIterator<Item = &'a PageRecord>) -> Table {
+    let yes_no = |b: bool| if b { "True" } else { "False" }.to_string();
+    let mut t = Table::new(&COOKIE_HEADERS);
+    for r in pages {
+        for k in r.cookies() {
+            t.rows.push(vec![r.address.clone(), k.name, k.value, k.domain, k.path, k.expiry, yes_no(k.secure), yes_no(k.http_only), k.same_site]);
+        }
+    }
+    t
+}
+
+/// The column names of [`console_of`], in English.
+pub const CONSOLE_HEADERS: [&str; 6] = ["Level", "Description", "Occurrences", "Stack Trace", "Issue URL", "Address"];
+
+/// The console entries of these pages, or only those that tell of a problem.
+pub fn console_of<'a>(pages: impl IntoIterator<Item = &'a PageRecord>, problems: bool) -> Table {
+    let mut t = Table::new(&CONSOLE_HEADERS);
+    for r in pages {
+        let found = r.js.iter().flat_map(|j| &j.console).filter(|e| !problems || matches!(e.level.as_str(), "error" | "warning" | "issue"));
+        t.rows
+            .extend(found.map(|e| vec![e.level_name().into(), e.text.clone(), e.occurrences().to_string(), e.stack.clone(), e.url.clone(), r.address.clone()]));
+    }
+    t
+}
+
+/// The column names of [`page_resources`], in English.
+pub const RESOURCE_HEADERS: [&str; 6] = ["Resource", "Status Code", "Status", "Size (Bytes)", "Transferred (Bytes)", "Content Type"];
+
+/// The files a page asked for while it was rendered: `all`, or those it did without.
+pub fn page_resources(r: &PageRecord, all: bool) -> Table {
+    let js = r.js.iter().flat_map(|j| j.resources.iter().filter(move |f| all || f.blocked()));
+    let row = |f: &crawlcraft_core::Resource| {
+        let n = |n: u64| n.to_string();
+        vec![f.url.clone(), n(f.status_code.into()), f.status.clone(), n(f.size), n(f.transferred), f.content_type.clone()]
+    };
+    // A crawl saved by an earlier version only has the addresses.
+    let old = r.js.iter().flat_map(|j| &j.failed_urls).map(|u| [vec![u.clone()], vec![String::new(); 5]].concat());
+    Table { rows: js.map(row).chain(old).collect(), ..Table::new(&RESOURCE_HEADERS) }
+}
+
+/// The column names of [`duplicates`], in English.
+pub const DUPLICATE_HEADERS: [&str; 6] = ["Address", "Duplicate Address", "Similarity", "Indexability", "Indexability Status", "Type"];
+
+/// The pages whose content is the same as or close to that of each of `urls`, the closest first, at
+/// most `most` of them. The indexability is the duplicate's.
+pub fn duplicates(d: &CrawlData, options: &AnalysisOptions, urls: &[String], most: usize) -> Table {
+    /// The most pages compared with every other; for more, the pairs are found as for the Content tab.
+    const ONE_BY_ONE: usize = 20;
+    let chosen: Vec<&PageRecord> = urls.iter().filter_map(|u| d.get(u)).collect();
+    let mut same: Vec<[&PageRecord; 2]> = Vec::new();
+    let mut near: Vec<(f32, [&PageRecord; 2])> = Vec::new();
+    if chosen.len() <= ONE_BY_ONE {
+        for a in &chosen {
+            for b in d.records.iter().filter(|b| b.address != a.address) {
+                match options.duplicate(a, b) {
+                    Some(Duplicate::Exact) => same.push([a, b]),
+                    Some(Duplicate::Near(alike)) => near.push((alike, [a, b])),
+                    None => {}
+                }
+            }
+        }
+    } else {
+        let mut by_hash: HashMap<u64, Vec<&PageRecord>> = HashMap::new();
+        for r in d.records.iter() {
+            by_hash.entry(r.hash).or_default().push(r);
+        }
+        let alike = |a: &PageRecord, b: &PageRecord| a.address != b.address && options.duplicate(a, b) == Some(Duplicate::Exact);
+        let pairs = chosen.iter().filter(|a| a.hash != 0).flat_map(|a| by_hash[&a.hash].iter().filter(|b| alike(a, b)).map(|b| [*a, *b]));
+        same.extend(pairs.take(most));
+        let chosen: HashSet<&str> = chosen.iter().map(|r| r.address.as_str()).collect();
+        near_pairs(&d.records, options, |a, b, alike| {
+            near.extend([[a, b], [b, a]].into_iter().filter(|p| chosen.contains(p[0].address.as_str())).map(|p| (alike, p)));
+        });
+    }
+    near.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let row = |[a, b]: [&PageRecord; 2], alike: f32, kind: &str| {
+        vec![a.address.clone(), b.address.clone(), format!("{:.0}%", alike * 100.0), b.indexability.label().into(), b.indexability_status.clone(), kind.into()]
+    };
+    let same = same.into_iter().map(|p| row(p, 1.0, "Exact Duplicates"));
+    let near = near.into_iter().map(|(alike, p)| row(p, alike, "Near Duplicates"));
+    Table { rows: same.chain(near).take(most).collect(), ..Table::new(&DUPLICATE_HEADERS) }
+}
+
 /// Builds `report` from the crawl.
-pub fn build(report: Report, d: &CrawlData, a: &Analysis, th: &Thresholds, counts: &FilterCounts) -> Table {
+pub fn build(report: Report, d: &CrawlData, a: &Analysis, config: &CrawlConfig, counts: &FilterCounts) -> Table {
     use Report as R;
+    let th = &config.thresholds;
     match report {
         R::AllRedirects => chains(d, Follow::Redirects, |c| !c.hops.is_empty()),
         R::RedirectChains => chains(d, Follow::Redirects, |c| c.hops.len() >= 2 || c.looped),
@@ -269,7 +439,7 @@ pub fn build(report: Report, d: &CrawlData, a: &Analysis, th: &Thresholds, count
         R::InsecureContent => insecure(d),
         R::SerpSummary => serp(d, a),
         R::OrphanPages => orphans(d, a, th),
-        R::AllIssues => all_issues(d, a, th, counts),
+        R::AllIssues => all_issues(config, counts),
         R::ConsoleLogSummary => console(d),
         R::PageSpeedOpportunities => opportunities(d),
         R::CssCoverage => coverage(d, Audit::UnusedCss),
@@ -280,9 +450,9 @@ pub fn build(report: Report, d: &CrawlData, a: &Analysis, th: &Thresholds, count
         R::AccessibilitySummary => accessibility(d),
         R::HttpHeaderSummary => headers(d),
         R::CookieSummary => cookies(d),
-        R::LanguageErrors => crate::proofing::errors_table(&d.records),
+        R::LanguageErrors => crate::proofing::errors_table(d.records.iter()),
         R::LanguageErrorsSummary => crate::proofing::summary_table(&d.records),
-        R::Segments => crate::segments::table(&d.records, a, th, crate::segments::View::Overview),
+        R::Segments => crate::segments::table(&d.records, a, config, crate::segments::View::Overview),
     }
 }
 
@@ -293,15 +463,16 @@ pub fn csv(t: &Table, path: &Path) -> std::io::Result<usize> {
 
 /// [`csv`] of rows made one at a time, so a long export needn't fit in memory.
 pub(crate) fn csv_rows<H: AsRef<str>, R: AsRef<[String]>>(headers: &[H], rows: impl Iterator<Item = R>, path: &Path) -> std::io::Result<usize> {
-    let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
-    writeln!(f, "{}", headers.iter().map(|h| field(h.as_ref())).collect::<Vec<_>>().join(","))?;
-    let mut n = 0;
-    for r in rows {
-        writeln!(f, "{}", r.as_ref().iter().map(|c| field(c)).collect::<Vec<_>>().join(","))?;
-        n += 1;
-    }
-    f.flush()?;
-    Ok(n)
+    replace_file(path, |f| {
+        f.write_all(BOM)?;
+        writeln!(f, "{}", headers.iter().map(|h| field(h.as_ref())).collect::<Vec<_>>().join(","))?;
+        let mut n = 0;
+        for r in rows {
+            writeln!(f, "{}", r.as_ref().iter().map(|c| field(c)).collect::<Vec<_>>().join(","))?;
+            n += 1;
+        }
+        Ok(n)
+    })
 }
 
 fn status_text(r: Option<&PageRecord>) -> (String, String) {
@@ -440,7 +611,7 @@ fn chains(d: &CrawlData, follow: Follow, keep: impl Fn(&Chain) -> bool) -> Table
 
 fn non_indexable_canonicals(d: &CrawlData) -> Table {
     let mut t = Table::new(&["Address", "Canonical Link Element", "Canonical Status Code", "Canonical Status", "Canonical Indexability Status"]);
-    for r in &d.records {
+    for r in d.records.iter() {
         let Some(c) = r.canonicals.first().filter(|c| **c != r.address) else { continue };
         let Some(target) = d.get(c).filter(|t| t.indexability != Indexability::Indexable) else { continue };
         t.rows.push(vec![r.address.clone(), c.clone(), target.status_code.to_string(), target.status.clone(), target.indexability_status.clone()]);
@@ -455,7 +626,7 @@ fn non_indexable_canonicals(d: &CrawlData) -> Table {
 fn pagination(d: &CrawlData, unlinked: bool) -> Table {
     let linked: HashSet<&str> = d.links.iter().filter(|l| l.kind == LinkKind::Hyperlink).map(|l| l.to.as_str()).collect();
     let mut t = Table::new(&["Source", "Type", "Pagination URL", "Status Code", "Status"]);
-    for r in &d.records {
+    for r in d.records.iter() {
         for (kind, list) in [("Next", &r.rel_next), ("Prev", &r.rel_prev)] {
             for url in list {
                 let target = d.get(url);
@@ -501,7 +672,7 @@ fn parse_errors(d: &CrawlData) -> Table {
 /// Every problem the structured data checks found.
 fn structured_errors(d: &CrawlData) -> Table {
     let mut t = Table::new(&["Address", "Item", "Format", "Severity", "Check", "Problem", "Occurrences"]);
-    for r in &d.records {
+    for r in d.records.iter() {
         for f in &r.structured.findings {
             t.rows.push(vec![
                 r.address.clone(),
@@ -529,7 +700,7 @@ fn in_the_way(r: &PageRecord, feature: &str) -> (u32, u32) {
 /// Every rich result feature of every page.
 fn rich_results(d: &CrawlData) -> Table {
     let mut t = Table::new(&["Address", "Feature", "Items", "Eligible Items", "Errors", "Warnings"]);
-    for r in &d.records {
+    for r in d.records.iter() {
         for f in &r.structured.features {
             let (errors, warnings) = in_the_way(r, &f.feature);
             let counts = [f.items, f.eligible, errors, warnings].map(|n| n.to_string());
@@ -555,7 +726,7 @@ fn rich_summary(d: &CrawlData) -> Table {
         first: &'a str,
     }
     let mut sums: BTreeMap<&str, Sum> = BTreeMap::new();
-    for r in &d.records {
+    for r in d.records.iter() {
         for f in &r.structured.features {
             let s = sums.entry(&f.feature).or_default();
             if s.urls == 0 {
@@ -604,7 +775,7 @@ fn rich_summary(d: &CrawlData) -> Table {
 fn structured_summary(d: &CrawlData) -> Table {
     let mut at: HashMap<_, usize> = HashMap::new();
     let mut found: Vec<(&Finding, usize, &str)> = Vec::new();
-    for r in &d.records {
+    for r in d.records.iter() {
         for f in &r.structured.findings {
             let i = *at.entry((f.format, &f.item, &f.problem)).or_insert_with(|| {
                 found.push((f, 0, &r.address));
@@ -644,7 +815,7 @@ pub(crate) fn structured_items(d: &CrawlData, keep: impl Fn(&PageRecord) -> bool
 /// Pages whose social image (from `image`) was crawled and answered other than 200.
 fn social_images(d: &CrawlData, image: impl Fn(&PageRecord) -> Option<&str>) -> Table {
     let mut t = Table::new(&["Address", "Image URL", "Status Code", "Status"]);
-    for r in &d.records {
+    for r in d.records.iter() {
         let Some(url) = image(r) else { continue };
         if let Some(target) = d.get(url).filter(|x| x.status_code != 200) {
             t.rows.push(vec![r.address.clone(), url.to_string(), target.status_code.to_string(), target.status.clone()]);
@@ -674,7 +845,8 @@ fn columns(cols: &[Column], records: impl Iterator<Item = impl std::ops::Deref<T
 /// How each indexable internal page's title and description would read in search results.
 fn serp(d: &CrawlData, a: &Analysis) -> Table {
     use Column as C;
-    let cols = [C::Address, C::Title1, C::Title1Length, C::Title1Pixels, C::Meta1, C::Meta1Length, C::Meta1Pixels];
+    let of = |m: Many| [Part::Text, Part::Length, Part::Pixels].map(|p| C::Nth(m, p, 0));
+    let cols: Vec<Column> = std::iter::once(C::Address).chain(of(Many::Title)).chain(of(Many::Meta)).collect();
     columns(&cols, d.records.iter().filter(|r| r.internal && r.is_html() && r.indexability == Indexability::Indexable), a)
 }
 
@@ -685,20 +857,16 @@ fn orphans(d: &CrawlData, a: &Analysis, th: &Thresholds) -> Table {
     columns(&cols, shown(d, a, th, TabId::Sitemaps, FilterId::OrphanUrls), a)
 }
 
-/// Every URL of every issue found, one line per issue and URL.
-fn all_issues(d: &CrawlData, a: &Analysis, th: &Thresholds, counts: &FilterCounts) -> Table {
-    let mut t = Table::new(&["Issue Name", "Issue Type", "Issue Priority", "Address"]);
-    for i in crate::issues::list(counts, th) {
-        for r in shown(d, a, th, i.tab, i.filter) {
-            t.rows.push(vec![i.name.clone(), i.kind.label().into(), i.priority.label().into(), r.address.clone()]);
-        }
-    }
-    t
+/// Every issue CrawlCraft checks for, also those not found.
+fn all_issues(config: &CrawlConfig, counts: &FilterCounts) -> Table {
+    let mut all = crate::issues::all(counts, config);
+    all.retain(|i| !i.disabled);
+    crate::issues::table(&all)
 }
 
 fn target_size(d: &CrawlData) -> Table {
     let mut t = Table::new(&["Address", "Small Targets"]);
-    for r in &d.records {
+    for r in d.records.iter() {
         if let Some(n) = r.js.as_ref().map(|j| j.small_targets).filter(|n| *n > 0) {
             t.rows.push(vec![r.address.clone(), n.to_string()]);
         }
@@ -712,9 +880,9 @@ fn target_size(d: &CrawlData) -> Table {
 fn console(d: &CrawlData) -> Table {
     let mut seen: HashMap<(&str, &str), (usize, &str)> = HashMap::new();
     let mut order = Vec::new();
-    for r in &d.records {
+    for r in d.records.iter() {
         let Some(js) = &r.js else { continue };
-        let mine: HashSet<(&str, &str)> = js.console.iter().map(|c| (c.level.as_str(), c.text.as_str())).collect();
+        let mine: HashSet<(&str, &str)> = js.console.iter().map(|c| (c.level_name(), c.text.as_str())).collect();
         for key in mine {
             let e = seen.entry(key).or_insert_with(|| {
                 order.push(key);
@@ -763,12 +931,16 @@ fn opportunities(d: &CrawlData) -> Table {
         let lines = pages.iter().filter_map(|p| p.rows.get(&audit)).flatten().filter(|r| r.depth == 0);
         let size = lines.filter_map(|r| r.bytes).reduce(|a, b| a + b);
         let sum = |of: fn(Saved) -> Option<f64>| pages.iter().filter_map(|p| of(p.saved(audit))).reduce(|a, b| a + b);
+        // Each average is over the pages that have a value for it, as the total is over those.
+        let average = |of: fn(Saved) -> Option<f64>| {
+            let (total, n) = pages.iter().filter_map(|p| of(p.saved(audit))).fold((0.0, 0u32), |(t, n), v| (t + v, n + 1));
+            (n > 0).then(|| total / f64::from(n))
+        };
         let (bytes, ms) = (sum(|s| s.bytes), sum(|s| s.ms));
-        let n = pages.len() as f64;
         let cell = |v: Option<f64>| v.map(whole).unwrap_or_default();
         rows.push((
             pages.len(),
-            vec![audit.label().to_string(), pages.len().to_string(), cell(size), cell(ms), cell(bytes), cell(ms.map(|v| v / n)), cell(bytes.map(|v| v / n))],
+            vec![audit.label().to_string(), pages.len().to_string(), cell(size), cell(ms), cell(bytes), cell(average(|s| s.ms)), cell(average(|s| s.bytes))],
         ));
     }
     rows.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
@@ -833,7 +1005,7 @@ fn pagespeed_errors(d: &CrawlData) -> Table {
 /// Each accessibility rule broken: how many pages and elements.
 fn accessibility(d: &CrawlData) -> Table {
     let mut by_rule: BTreeMap<u16, (usize, u64)> = BTreeMap::new();
-    for r in &d.records {
+    for r in d.records.iter() {
         for (rule, n) in &r.audit.a11y {
             let e = by_rule.entry(*rule).or_default();
             e.0 += 1;
@@ -853,7 +1025,7 @@ fn accessibility(d: &CrawlData) -> Table {
 /// common value.
 fn headers(d: &CrawlData) -> Table {
     let mut by_name: BTreeMap<String, (usize, HashMap<&str, usize>)> = BTreeMap::new();
-    for r in &d.records {
+    for r in d.records.iter() {
         let mut mine: HashSet<String> = HashSet::new();
         for (k, v) in &r.headers {
             let name = k.to_ascii_lowercase();
@@ -881,11 +1053,9 @@ fn headers(d: &CrawlData) -> Table {
 fn cookies(d: &CrawlData) -> Table {
     let mut seen: HashMap<(String, String, String), (crawlcraft_core::cookies::Cookie, usize, &str)> = HashMap::new();
     let mut order = Vec::new();
-    for r in &d.records {
+    for r in d.records.iter() {
         for c in r.cookies() {
-            let host = url::Url::parse(&r.address).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
-            let domain = if c.domain.is_empty() { host } else { c.domain.clone() };
-            let key = (c.name.clone(), domain, c.path.clone());
+            let key = (c.name.clone(), c.domain.clone(), c.path.clone());
             let e = seen.entry(key.clone()).or_insert_with(|| {
                 order.push(key);
                 (c, 0, r.address.as_str())
@@ -915,12 +1085,13 @@ fn cookies(d: &CrawlData) -> Table {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     fn data(pages: Vec<PageRecord>) -> CrawlData {
         let mut d = CrawlData::default();
         for r in pages {
             d.index.insert(r.address.clone(), d.records.len());
-            d.records.push(r);
+            Arc::make_mut(&mut d.records).push(r);
         }
         d
     }
@@ -935,7 +1106,60 @@ mod tests {
     }
 
     fn table(report: Report, d: &CrawlData) -> Table {
-        build(report, d, &Analysis::default(), &Thresholds::default(), &FilterCounts::default())
+        build(report, d, &Analysis::default(), &CrawlConfig::default(), &FilterCounts::default())
+    }
+
+    #[test]
+    fn a_csv_file_opens_with_a_byte_order_mark_so_spreadsheets_read_it_as_utf8() {
+        let path = std::env::temp_dir().join(format!("crawlcraft-bom-{}.csv", std::process::id()));
+        csv_rows(&["Title"], std::iter::once(vec!["Şehir rehberi".to_string()]), &path).expect("write");
+        let bytes = std::fs::read(&path).expect("read");
+        let _ = std::fs::remove_file(&path);
+        assert!(bytes.starts_with(BOM), "{bytes:?}");
+        assert_eq!(String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}').lines().collect::<Vec<_>>(), ["Title", "Şehir rehberi"]);
+    }
+
+    #[test]
+    fn a_pages_duplicates_are_listed_the_closest_first_however_many_pages_are_chosen() {
+        let values = |changed: u32| (0..64).map(|i| if i < changed { 1000 + i } else { i }).collect::<Vec<u32>>();
+        let html = |name: &str, hash, changed| {
+            let mut r = page(&format!("https://a.com/{name}"), 200, None, None);
+            (r.hash, r.audit.minhash, r.indexability) = (hash, values(changed), Indexability::Indexable);
+            r
+        };
+        let mut pages = vec![html("a", 1, 0), html("far", 2, 4), html("near", 3, 1), html("copy", 1, 0), html("other", 4, 40)];
+        // Enough unlike pages that the pairs are found the other way.
+        pages.extend((0..30u32).map(|i| {
+            let mut r = html(&format!("x{i}"), 100 + u64::from(i), 0);
+            r.audit.minhash = (0..64).map(|n| 10_000 * (i + 1) + n).collect();
+            r
+        }));
+        let d = data(pages);
+        let options = AnalysisOptions::default();
+        let every: Vec<String> = d.records.iter().map(|r| r.address.clone()).collect();
+        let of_a = |urls: &[String], most| -> Vec<(String, String)> {
+            let found = duplicates(&d, &options, urls, most).rows;
+            found.into_iter().filter(|r| r[0] == "https://a.com/a").map(|r| (r[1].trim_start_matches("https://a.com/").to_string(), r[2].clone())).collect()
+        };
+        let expected = [("copy", "100%"), ("near", "98%"), ("far", "94%")].map(|(a, b)| (a.to_string(), b.to_string()));
+        assert_eq!(of_a(&every[..1], usize::MAX), expected);
+        assert_eq!(of_a(&every, usize::MAX), expected);
+        assert_eq!(of_a(&every[..1], 2), expected[..2]);
+        assert_eq!(duplicates(&d, &options, &every[..1], 1).rows[0][3..], ["Indexable", "", "Exact Duplicates"]);
+    }
+
+    #[test]
+    fn a_pages_files_are_those_it_did_without_or_all() {
+        let file = |url: &str, status_code| crawlcraft_core::Resource { url: url.into(), status_code, ..Default::default() };
+        let mut r = PageRecord::new("https://a.com/".into(), true, 0);
+        let js = crawlcraft_core::JsAudit { resources: vec![file("a", 200), file("b", 301), file("c", 404), file("d", 0)], ..Default::default() };
+        r.js = Some(Box::new(js));
+        let names = |r: &PageRecord, all| page_resources(r, all).rows.iter().map(|row| row[0].clone()).collect::<String>();
+        assert_eq!((names(&r, true), names(&r, false)), ("abcd".into(), "cd".into()));
+        // Crawls saved before the files were kept.
+        r.js = Some(Box::new(crawlcraft_core::JsAudit { failed_urls: vec!["x".into()], ..Default::default() }));
+        let old = page_resources(&r, false);
+        assert!(old.rows.len() == 1 && old.rows[0].len() == old.headers.len());
     }
 
     #[test]
@@ -994,6 +1218,26 @@ mod tests {
         let o = table(Report::PageSpeedOpportunities, &d);
         assert_eq!((o.rows.len(), o.rows[0][1].as_str(), o.rows[0][2].as_str()), (1, "2", "2100"));
         assert_eq!(table(Report::PageSpeed(Audit::UnusedCss), &d).rows.len(), 3);
+    }
+
+    #[test]
+    fn average_savings_are_over_the_pages_that_report_one() {
+        let failing = |addr: &str, ms: Option<f64>| {
+            let mut r = page(addr, 200, None, None);
+            let values = ms.into_iter().map(|v| ("minify_css_ms".to_string(), v)).collect();
+            r.pagespeed = Some(Box::new(PageSpeed { failed: vec![Audit::MinifyCss], values, ..PageSpeed::default() }));
+            r
+        };
+        let d =
+            data(vec![failing("https://s/a", Some(100.0)), failing("https://s/b", Some(300.0)), failing("https://s/c", None), failing("https://s/d", None)]);
+        let o = table(Report::PageSpeedOpportunities, &d);
+        assert_eq!(o.rows.len(), 1);
+        assert_eq!(
+            (o.rows[0][1].as_str(), o.rows[0][3].as_str(), o.rows[0][5].as_str()),
+            ("4", "400", "200"),
+            "the average is over the two that report a saving"
+        );
+        assert_eq!(o.rows[0][6], "", "no page reports bytes");
     }
 
     #[test]

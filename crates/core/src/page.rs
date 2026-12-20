@@ -1,5 +1,8 @@
 //! The record kept for every URL the crawl meets.
 
+use std::cell::RefCell;
+use std::sync::Arc;
+
 use crate::rich::Detected;
 use crate::structured::{Finding, Severity};
 
@@ -243,17 +246,17 @@ pub struct LinkRecord {
     /// The page area the link is in (Custom Link Positions); empty for one that isn't in the
     /// page's content, as a redirect or canonical.
     #[serde(default)]
-    pub position: std::sync::Arc<str>,
+    pub position: Arc<str>,
     /// The open elements from `html` down to the link's own.
     #[serde(default)]
-    pub path: std::sync::Arc<str>,
+    pub path: Arc<str>,
     /// The element's `title`, `target` and `rel`; empty without one.
     #[serde(default)]
-    pub title: std::sync::Arc<str>,
+    pub title: Arc<str>,
     #[serde(default)]
-    pub target: std::sync::Arc<str>,
+    pub target: Arc<str>,
     #[serde(default)]
-    pub rel: std::sync::Arc<str>,
+    pub rel: Arc<str>,
     #[serde(default)]
     pub path_type: PathType,
     #[serde(default)]
@@ -334,6 +337,34 @@ impl StructuredData {
     }
 }
 
+pub type Headers = Vec<(String, String)>;
+
+/// What stands in a request header for a value that isn't kept.
+pub const NOT_KEPT: &str = "(not kept)";
+
+/// A request's headers as they are kept: passwords, keys and cookies are left out. Requests mostly
+/// send the same ones, which are then kept once.
+pub fn sent(mut headers: Headers) -> Arc<Headers> {
+    thread_local! {
+        static LAST: RefCell<Arc<Headers>> = RefCell::default();
+    }
+    for (name, value) in &mut headers {
+        if crate::config::is_secret_header(name) {
+            *value = NOT_KEPT.into();
+        }
+    }
+    LAST.with_borrow_mut(|last| {
+        if **last != headers {
+            *last = Arc::new(headers);
+        }
+        last.clone()
+    })
+}
+
+fn read_sent<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Arc<Headers>, D::Error> {
+    serde::Deserialize::deserialize(d).map(sent)
+}
+
 /// Everything known about one URL.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -375,6 +406,9 @@ pub struct PageRecord {
     pub language: Option<String>,
     pub http_version: String,
     pub headers: Vec<(String, String)>,
+    /// What the crawler sent, without what is secret ([`sent`]).
+    #[serde(deserialize_with = "read_sent")]
+    pub request_headers: Arc<Headers>,
     pub last_modified: Option<String>,
     /// robots.txt disallows the URL, so it wasn't fetched (Respect robots.txt).
     pub blocked_by_robots: bool,
@@ -422,10 +456,61 @@ pub struct PageRecord {
 /// What one page's HTML says about the checks that need no other page.
 /// One Chrome console entry.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct ConsoleEntry {
     /// `error`, `warning`, `issue`, `info` or `debug`.
     pub level: String,
     pub text: String,
+    /// How often it came; 0 in crawls saved before this was counted.
+    pub count: u32,
+    /// The place in the script it came from.
+    pub stack: String,
+    /// The file it is about.
+    pub url: String,
+}
+
+impl ConsoleEntry {
+    const LEVELS: [(&str, &str); 5] = [
+        ("error", "JavaScript Error"),
+        ("warning", "JavaScript Warning"),
+        ("info", "JavaScript Info"),
+        ("debug", "JavaScript Debug"),
+        ("issue", "Chrome Issue"),
+    ];
+
+    /// Its level's place among the levels, the most serious first.
+    pub fn rank(&self) -> usize {
+        Self::LEVELS.iter().position(|(l, _)| *l == self.level).unwrap_or(2)
+    }
+
+    /// Its level's name.
+    pub fn level_name(&self) -> &'static str {
+        Self::LEVELS[self.rank()].1
+    }
+
+    pub fn occurrences(&self) -> usize {
+        self.count.max(1) as usize
+    }
+}
+
+/// A file a page asked for while it was rendered.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Resource {
+    pub url: String,
+    /// 0 when there was no answer; `status` says why.
+    pub status_code: u16,
+    pub status: String,
+    pub content_type: String,
+    pub size: u64,
+    pub transferred: u64,
+}
+
+impl Resource {
+    /// The page did without it: it was refused, failed or answered with an error.
+    pub fn blocked(&self) -> bool {
+        !matches!(self.status_code / 100, 2 | 3)
+    }
 }
 
 /// What JavaScript rendering found on a page, next to the original HTML.
@@ -441,12 +526,15 @@ pub struct JsAudit {
     /// Hyperlink targets found only in the rendered HTML.
     pub js_outlinks: Vec<String>,
     pub console: Vec<ConsoleEntry>,
-    /// Resources the page asked for that failed (an error status or no response).
-    pub failed_resources: u32,
-    /// Their addresses; empty in crawls saved before they were kept.
+    /// The files the page asked for, each address once.
+    pub resources: Vec<Resource>,
+    /// Addresses that answered with an error, in crawls saved before `resources` were kept.
     pub failed_urls: Vec<String>,
     /// Tap targets smaller than 24 by 24 CSS pixels.
     pub small_targets: u32,
+    /// Selectors of some of them ([`crate::a11y::MOST_PLACES`]), and of the low contrast ones below.
+    pub small_target_places: Vec<String>,
+    pub contrast_places: Vec<String>,
     /// Share of the visible text (0 to 1) set smaller than 12 CSS pixels.
     pub small_text_share: f32,
     /// The page is wider than the window, so it scrolls sideways.
@@ -454,12 +542,17 @@ pub struct JsAudit {
     /// Text elements below the contrast the WCAG AA level asks for.
     pub contrast_fails: u32,
     /// PNG of the rendered window.
-    pub screenshot: Option<std::sync::Arc<Vec<u8>>>,
+    pub screenshot: Option<Arc<Vec<u8>>>,
 }
 
 impl JsAudit {
+    /// The addresses of the files the page did without.
+    pub fn blocked_urls(&self) -> impl Iterator<Item = &String> {
+        self.resources.iter().filter(|r| r.blocked()).map(|r| &r.url).chain(&self.failed_urls)
+    }
+
     pub fn count(&self, level: &str) -> usize {
-        self.console.iter().filter(|c| c.level == level).count()
+        self.console.iter().filter(|c| c.level == level).map(ConsoleEntry::occurrences).sum()
     }
 }
 
@@ -486,6 +579,11 @@ pub struct PageAudit {
     pub protocol_relative: u32,
     /// Flesch reading-ease score of the body text (None when it has no words).
     pub reading_ease: Option<f32>,
+    /// The sentences of the body text, and the words in one on average.
+    pub sentences: u32,
+    pub words_per_sentence: Option<f32>,
+    /// How much of the HTML is text a visitor reads, in percent.
+    pub text_ratio: Option<f32>,
     pub lorem_ipsum: bool,
     pub soft_404: bool,
     /// The page's bookmarks (`id`s and `<a name>`s).
@@ -503,6 +601,8 @@ pub struct PageAudit {
     /// What the tree builder saw of `<html>`, `<head>` and `<body>`.
     pub structure: crate::dom::Structure,
     pub a11y: crate::a11y::Violations,
+    /// The rules the page has something for and keeps to.
+    pub a11y_passed: Vec<u16>,
     /// The `<meta name="viewport">` content.
     pub viewport: Option<String>,
     /// Elements that need a browser plugin (applets, Flash, Silverlight).
@@ -576,6 +676,7 @@ impl PageRecord {
             language: None,
             http_version: String::new(),
             headers: Vec::new(),
+            request_headers: Arc::default(),
             last_modified: None,
             blocked_by_robots: false,
             robots_disallowed: false,
@@ -610,12 +711,24 @@ impl PageRecord {
         self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
     }
 
+    /// The value of every line of a header sent several times, in order.
+    pub fn header_lines<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        self.headers.iter().filter(move |(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+
+    /// The first `Refresh` line that names a URL.
+    pub fn http_refresh(&self) -> Option<&str> {
+        self.header_lines("refresh").find(|v| crate::tabs::refresh_target(v).is_some())
+    }
+
     /// The meta robots and X-Robots-Tag directives, lower-cased and split.
     pub fn directives(&self) -> Vec<String> {
         let mut d: Vec<String> = Vec::new();
         for src in self.meta_robots.iter().chain(self.x_robots_tag.iter()) {
             for part in src.split(',') {
                 let p = part.trim().to_ascii_lowercase();
+                // `googlebot:` scopes a directive to Google, whose directives are honoured.
+                let p = p.strip_prefix("googlebot:").unwrap_or(&p).trim().to_string();
                 if !p.is_empty() {
                     d.push(p);
                 }

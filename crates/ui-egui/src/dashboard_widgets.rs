@@ -1,16 +1,65 @@
 //! What each Dashboard widget draws, its title, and its settings form.
 
+use std::sync::Arc;
+
 use egui::{Align2, Color32, Rect, Sense, Stroke, Ui, pos2, vec2};
 
 use crate::Shell;
 use crate::dashboard_model::{AuditItem, IssueCount, Kind, ProgressItem, Reach, Stats, Summary, Widget};
 use crate::i18n::{decimal, tr};
-use crate::overview::{depth_buckets, donut, donut_with, response_buckets};
+use crate::overview::{donut, donut_with};
 use crate::theme::Theme;
 use crawlcraft_core::tabs::NON_INDEXABLE_REASONS;
 use crawlcraft_core::{Analysis, FilterId, Indexability, TabId, Thresholds};
-use crawlcraft_engine::issues::{self, IssueKind, Priority};
+use crawlcraft_engine::issues::{self, Issue, IssueChanges, IssueKind, Priority};
 use crawlcraft_engine::segments::View;
+
+/// The issue list, kept with the view generation and the person's issue changes it was worked out from.
+struct IssueSnap {
+    generation: u64,
+    changes: IssueChanges,
+    list: Arc<Vec<Issue>>,
+}
+
+/// What the widgets keep between frames. Each value is kept while the data it was worked out
+/// from stays the same: the view generation, and for issues also the person's issue changes.
+#[derive(Default)]
+pub struct Cache {
+    issues: Option<IssueSnap>,
+    non_indexable: Option<(u64, Vec<usize>)>,
+}
+
+/// The issue list kept in `slot`, when it was worked out for this generation and these changes.
+fn kept_issues(slot: &Option<IssueSnap>, generation: u64, changes: &IssueChanges) -> Option<Arc<Vec<Issue>>> {
+    slot.as_ref().filter(|s| s.generation == generation && s.changes == *changes).map(|s| Arc::clone(&s.list))
+}
+
+/// The value kept for `key`, or `work` done again when the key has changed since.
+fn memo<K: PartialEq, V: Clone>(slot: &mut Option<(K, V)>, key: K, work: impl FnOnce() -> V) -> V {
+    if let Some((k, v)) = slot.as_ref()
+        && *k == key
+    {
+        return v.clone();
+    }
+    let v = work();
+    *slot = Some((key, v.clone()));
+    v
+}
+
+/// The issues found, as the Issues list shows them; worked out again only when the view or the
+/// issue changes differ from the last time.
+fn found_issues(shell: &mut Shell) -> Arc<Vec<Issue>> {
+    let generation = shell.session.view_generation();
+    // Compared in place: the issue changes are copied only when the list is worked out again.
+    let kept = shell.session.with_config(|c| kept_issues(&shell.dash_cache.issues, generation, &c.issue_changes));
+    if let Some(list) = kept {
+        return list;
+    }
+    let counts = shell.counts();
+    let (changes, list) = shell.session.with_config(|c| (c.issue_changes.clone(), Arc::new(issues::list(&counts, c))));
+    shell.dash_cache.issues = Some(IssueSnap { generation, changes, list: Arc::clone(&list) });
+    list
+}
 
 /// Where the open button of a widget leads.
 pub enum Open {
@@ -124,8 +173,7 @@ fn progress_value(shell: &Shell, p: ProgressItem) -> String {
 }
 
 fn issue_count(shell: &mut Shell, c: IssueCount) -> usize {
-    let counts = shell.counts();
-    let list = issues::list(&counts, &shell.session.config().thresholds);
+    let list = found_issues(shell);
     let n = |k: IssueKind| list.iter().filter(|i| i.kind == k).count();
     match c {
         IssueCount::Issues => n(IssueKind::Issue),
@@ -202,46 +250,77 @@ fn chart(shell: &mut Shell, ui: &mut Ui, body: Rect, tab: TabId, reach: Reach) {
 fn overview(shell: &mut Shell, ui: &mut Ui, body: Rect, stats: Stats, table: bool) {
     let rows = match stats {
         Stats::Summary => Summary::ALL.iter().map(|s| (tr(s.label()), summary_value(shell, *s))).collect(),
-        Stats::CrawlDepth => depth_buckets(shell),
-        Stats::ResponseTimes => response_buckets(shell),
+        Stats::CrawlDepth if !table => {
+            let rows = crate::site_pane::depth_rows(shell);
+            return columns(ui, body, &rows, &crate::site_pane::RESPONSE_COLOURS, &[]);
+        }
+        Stats::CrawlDepth => crate::site_pane::depth_rows(shell).into_iter().map(|(name, n)| (name, n.iter().sum())).collect(),
+        Stats::ResponseTimes => crate::site_pane::time_rows(shell).0,
     };
     // The summary is a table only.
     if table || stats == Stats::Summary {
         let total = if stats == Stats::Summary { summary_value(shell, Summary::Encountered) } else { rows.iter().map(|r| r.1).sum() };
-        value_table(ui, body, &[tr("URLs"), tr("% of Total")], &rows, total);
-    } else if rows.iter().all(|r| r.1 == 0) {
-        empty(ui, body);
+        value_table(ui, body, &[String::new(), tr("URLs"), tr("% of Total")], &rows, total);
     } else {
-        columns(ui, body, &rows);
+        let rows: Vec<_> = rows.into_iter().map(|(name, n)| (name, vec![n])).collect();
+        columns(ui, body, &rows, &[Theme::c().dash_accent], &[]);
     }
 }
 
-/// Upright bars with the count over each and the label under it.
-fn columns(ui: &Ui, body: Rect, rows: &[(String, usize)]) {
+/// Upright bars with the count over each and the label under it. A bar is made of its counts, one
+/// on the other in `colours`; `names` says what the colours mean, where there's room for it.
+pub(crate) fn columns(ui: &Ui, body: Rect, rows: &[(String, Vec<usize>)], colours: &[Color32], names: &[String]) {
+    let sum = |r: &(String, Vec<usize>)| r.1.iter().sum::<usize>();
+    let max = rows.iter().map(sum).max().unwrap_or(0) as f32;
+    if max == 0.0 {
+        return empty(ui, body);
+    }
     let p = ui.painter().with_clip_rect(body);
-    let max = rows.iter().map(|r| r.1).max().unwrap_or(1).max(1) as f32;
     let label_h = 20.0;
-    let plot = Rect::from_min_max(pos2(body.left() + 4.0, body.top() + 18.0), pos2(body.right() - 4.0, body.bottom() - label_h));
+    let mut plot = Rect::from_min_max(pos2(body.left() + 4.0, body.top() + 18.0), pos2(body.right() - 4.0, body.bottom() - label_h));
+    let mut x = plot.left();
+    // Only the colours the chart has.
+    for (i, name) in names.iter().enumerate().filter(|(i, _)| rows.iter().any(|r| r.1.get(*i).is_some_and(|n| *n > 0))) {
+        let text = p.layout_no_wrap(name.clone(), Theme::font(Theme::FONT_SMALL), Theme::c().text);
+        if x + text.size().x + 14.0 > plot.right() && x > plot.left() {
+            x = plot.left();
+            plot.min.y += 16.0;
+        }
+        let at = pos2(x, plot.top() - 18.0);
+        p.rect_filled(Rect::from_min_size(at + vec2(0.0, 2.0), vec2(10.0, 10.0)), 2.0, colours[i % colours.len()]);
+        x += text.size().x + 26.0;
+        p.galley(at + vec2(14.0, 0.0), text, Theme::c().text);
+    }
+    if !names.is_empty() {
+        plot.min.y += 18.0;
+    }
     p.line_segment([plot.left_bottom(), plot.right_bottom()], Stroke::new(1.0, Theme::c().dash_border));
     let slot = plot.width() / rows.len().max(1) as f32;
-    for (i, (label, n)) in rows.iter().enumerate() {
+    for (i, row) in rows.iter().enumerate() {
         let x = plot.left() + slot * (i as f32 + 0.5);
-        let h = plot.height() * *n as f32 / max;
-        let bar = Rect::from_min_max(pos2(x - slot * 0.35, plot.bottom() - h), pos2(x + slot * 0.35, plot.bottom()));
-        p.rect_filled(bar, 0.0, Theme::c().dash_accent);
-        p.text(pos2(x, bar.top() - 2.0), Align2::CENTER_BOTTOM, n.to_string(), Theme::font(11.0), Theme::c().text);
-        let short = crate::widgets::elide(&p, label.clone(), slot - 2.0);
+        let mut top = plot.bottom();
+        for (n, colour) in row.1.iter().zip(colours.iter().cycle()).filter(|(n, _)| **n > 0) {
+            let h = plot.height() * *n as f32 / max;
+            p.rect_filled(Rect::from_min_max(pos2(x - slot * 0.35, top - h), pos2(x + slot * 0.35, top)), 0.0, *colour);
+            top -= h;
+        }
+        p.text(pos2(x, top - 2.0), Align2::CENTER_BOTTOM, sum(row).to_string(), Theme::font(11.0), Theme::c().text);
+        let short = crate::widgets::elide(&p, row.0.clone(), slot - 2.0);
         p.text(pos2(x, plot.bottom() + 4.0), Align2::CENTER_TOP, short, Theme::font(11.0), Theme::c().text);
     }
 }
 
+/// The height of a row of [`value_table`].
+pub(crate) const VALUE_ROW: f32 = 22.0;
+
 /// Name, count and share of the total, one row each, striped.
-fn value_table(ui: &Ui, body: Rect, heads: &[String; 2], rows: &[(String, usize)], total: usize) {
-    let p = ui.painter().with_clip_rect(body);
-    let row_h = 22.0;
+pub(crate) fn value_table(ui: &Ui, body: Rect, heads: &[String; 3], rows: &[(String, usize)], total: usize) {
+    let p = ui.painter().with_clip_rect(body.intersect(ui.clip_rect()));
+    let row_h = VALUE_ROW;
     let (c1, c2) = (body.right() - 90.0, body.right() - 4.0);
-    p.text(pos2(c1, body.top() + row_h / 2.0), Align2::RIGHT_CENTER, &heads[0], Theme::bold(Theme::FONT), Theme::c().text);
-    p.text(pos2(c2, body.top() + row_h / 2.0), Align2::RIGHT_CENTER, &heads[1], Theme::bold(Theme::FONT), Theme::c().text);
+    p.text(pos2(body.left() + 4.0, body.top() + row_h / 2.0), Align2::LEFT_CENTER, &heads[0], Theme::bold(Theme::FONT), Theme::c().text);
+    p.text(pos2(c1, body.top() + row_h / 2.0), Align2::RIGHT_CENTER, &heads[1], Theme::bold(Theme::FONT), Theme::c().text);
+    p.text(pos2(c2, body.top() + row_h / 2.0), Align2::RIGHT_CENTER, &heads[2], Theme::bold(Theme::FONT), Theme::c().text);
     for (i, (label, n)) in rows.iter().enumerate() {
         let r = Rect::from_min_size(pos2(body.left(), body.top() + row_h * (i as f32 + 1.0)), vec2(body.width(), row_h));
         if i % 2 == 1 {
@@ -280,11 +359,11 @@ fn kind_mark(p: &egui::Painter, c: egui::Pos2, k: IssueKind) {
 }
 
 fn issue_list(shell: &mut Shell, ui: &mut Ui, body: Rect, kinds: [bool; 3], priorities: [bool; 3], top: usize) {
-    let counts = shell.counts();
-    let th = shell.session.config().thresholds;
+    let found = found_issues(shell);
+    let th = shell.session.with_config(|c| c.thresholds);
     let kind_on = |k: IssueKind| kinds[k as usize];
     let prio_on = |p: Priority| priorities[p as usize];
-    let list: Vec<_> = issues::list(&counts, &th).into_iter().filter(|i| kind_on(i.kind) && prio_on(i.priority)).take(top).collect();
+    let list: Vec<&Issue> = found.iter().filter(|i| kind_on(i.kind) && prio_on(i.priority)).take(top).collect();
     if list.is_empty() {
         note(ui, body, &tr("No issues found"));
         return;
@@ -382,19 +461,22 @@ fn reason_colour(i: usize) -> Color32 {
 }
 
 fn non_indexable(shell: &mut Shell, ui: &mut Ui, body: Rect, reasons: [bool; NON_INDEXABLE_REASONS.len()], bar: bool) {
+    let key = shell.session.view_generation();
     let a = shell.analysis();
-    let counts: Vec<usize> = shell.session.with_data(|d| {
-        NON_INDEXABLE_REASONS
-            .iter()
-            .map(|reason| {
-                d.records
-                    .iter()
-                    .filter(|r| {
-                        r.internal && a.picked(r) && r.indexability == Indexability::NonIndexable && r.indexability_status.split(',').any(|s| s == *reason)
-                    })
-                    .count()
-            })
-            .collect()
+    let counts: Vec<usize> = memo(&mut shell.dash_cache.non_indexable, key, || {
+        shell.session.with_data(|d| {
+            NON_INDEXABLE_REASONS
+                .iter()
+                .map(|reason| {
+                    d.records
+                        .iter()
+                        .filter(|r| {
+                            r.internal && a.picked(r) && r.indexability == Indexability::NonIndexable && r.indexability_status.split(',').any(|s| s == *reason)
+                        })
+                        .count()
+                })
+                .collect()
+        })
     });
     let parts: Vec<(String, usize)> =
         NON_INDEXABLE_REASONS.iter().zip(&counts).zip(reasons).map(|((r, n), on)| (format!("{} ({n})", tr(r)), if on { *n } else { 0 })).collect();
@@ -577,5 +659,45 @@ fn kind_settings(ui: &mut Ui, kind: &mut Kind, th: &Thresholds, a: &Analysis) {
             combo(ui, "dash_shape", bar, &[(false, tr("Doughnut")), (true, tr("Bar"))]);
             ui.end_row();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{IssueSnap, kept_issues, memo};
+    use crawlcraft_engine::issues::IssueChanges;
+    use std::sync::Arc;
+
+    #[test]
+    fn the_issue_list_is_kept_only_while_its_generation_and_changes_hold() {
+        let mut changes = IssueChanges::default();
+        let list = Arc::new(Vec::new());
+        let slot = Some(IssueSnap { generation: 7, changes: changes.clone(), list: Arc::clone(&list) });
+        let kept = kept_issues(&slot, 7, &changes).expect("same generation and changes: kept");
+        assert!(Arc::ptr_eq(&kept, &list), "the kept list is the one worked out before, not a new one");
+        assert!(kept_issues(&slot, 8, &changes).is_none(), "a new view generation works the list out again");
+        changes.change("page_titles:Missing", |c| c.disabled = true);
+        assert!(kept_issues(&slot, 7, &changes).is_none(), "a changed issue setting works the list out again");
+        assert!(kept_issues(&None, 7, &changes).is_none(), "nothing kept yet");
+    }
+
+    #[test]
+    fn a_kept_value_is_worked_out_again_only_when_its_key_changes() {
+        let mut slot: Option<(u64, usize)> = None;
+        let mut runs = 0;
+        let first = memo(&mut slot, 1, || {
+            runs += 1;
+            runs
+        });
+        let again = memo(&mut slot, 1, || {
+            runs += 1;
+            runs
+        });
+        assert_eq!((first, again, runs), (1, 1, 1), "an unchanged key reuses the value");
+        let changed = memo(&mut slot, 2, || {
+            runs += 1;
+            runs
+        });
+        assert_eq!((changed, runs), (2, 2), "a changed key works the value out again");
     }
 }

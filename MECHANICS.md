@@ -8,7 +8,7 @@ start script through `system()`, so all behaviour lives in the Java archive. "es
 
 ## Window layout
 
-Window 1470 × 846, right pane 615 wide, lower pane 315 high, light theme: taken from the original's saved window
+Window 1470 × 846, right pane 615 wide, lower pane 315 high, light theme: taken from the original's saved window (CrawlCraft's own panes are 612 and 318 pt: `theme.rs` RIGHT_PANE and LOWER_PANE, see DESIGN.md)
 preferences on this computer. The original lists more tabs than CrawlCraft has (for example Dashboard, AMP, Social,
 Mobile, Accessibility, custom search and extraction, Analytics, Search Console, and several lower-pane tabs);
 those are left out for now.
@@ -89,7 +89,7 @@ Defaults from `seo.spider.config.SpiderFilterWatermarkConfig.<init>()`; the pixe
 | Low content | under 200 words | `@0075` |
 | High external / internal outlinks | over 10 / over 1000 | `@0045, @004b`; "over" (strict) estimated |
 | High crawl depth | over 3 | `@0052`; "over" (strict) estimated |
-| HTML document / resource over | 2 MB (Validation tab, not built yet) | `@007c, @0081` |
+| HTML document / resource over | 2 MB | `@007c, @0081` |
 | Slow response | over 1 s | estimated |
 
 ### How the filters compare
@@ -170,8 +170,10 @@ configuration; `seo.spider.config.SpiderCrawlConfig`). Redirect and canonical ta
 dropped and counted, and lines without a web address are counted. Upload offers a file (text, CSV/TSV, or a
 sitemap .xml on disk; workbooks are refused with a message), typed URLs, the clipboard, and downloading an XML
 sitemap (an index is followed). Export next to Upload writes the Internal columns in upload order, with an empty
-row for a URL not crawled. Switching mode clears the crawl. CrawlCraft reads every `http(s)://` cell of a CSV line
-and a single bare host per line (estimated).
+row for a URL not crawled. Switching mode clears the crawl. A text list holds one URL a line,
+commas and semicolons included, and a CSV is read by its cells (jar: one reader per file type). CrawlCraft reads every
+`http(s)://` cell of a CSV line, takes pasted text with a headings line for a CSV too, and reads a single bare host
+per line (estimated).
 
 ## Automation
 
@@ -193,7 +195,8 @@ and writes one CSV per supported tab, then prints the issues.
   legend box at the left listing only non-empty shares. Colours HTML #82b545, JavaScript
   #c2dc70, CSS #e1f8c7, Images #adb7d5 (the rest are ours). Title in the band above the graph.
 - Data-table rows are 20 pt, striped #f9f9f9 / #f4f4f4 with #dbdbdb rules; the row number
-  column is 30 pt, bold and centred. Address 500 pt, Content Type 200 pt, other columns 100 pt.
+  column is 30 pt, bold and centred. Address 500 pt, Content Type 200 pt; each column
+  has its own width, most 100 to 400 pt.
   Cut text ends in "...". The "+" column chooser stays at the visible header's right edge.
 - The filter total line adds the share of the tab ("496 (100,00%)"). Numbers use the
   language's decimal mark. The window title is "<start URL with non-alphanumerics as -> -
@@ -270,17 +273,21 @@ and writes one CSV per supported tab, then prints the issues.
   to F (> 846 mg). High Carbon Rating is F.
 - Mobile: only the checks the HTML answers are run (Viewport Not Set, Contains Unsupported
   Plugins, Mobile Alternate Link). Target Size, Content Not Sized Correctly and Illegible Font
-  Size need a rendered page and are left out.
+  Size need a rendered page: in JavaScript mode the browser probe measures them (see JavaScript
+  rendering below); in Text Only mode they are left out.
 - Accessibility: the original runs an open rule engine on the rendered page. We run the rules
   that the HTML alone can decide (72 of them), with the original's rule names; rules that need
-  layout or colour (contrast, target size, region, scrollable regions, links in text blocks,
-  focus order) are not run, and the accessibility scores are left out. Each rule's WCAG level
+  layout (region, scrollable regions, links in text blocks, focus order) are not run, and the
+  accessibility scores are left out. Contrast and target size are run from the browser probe in
+  JavaScript mode only; Text Only mode does not run them. Each rule's WCAG level
   follows the rule catalogue; filter order (levels, then rules by level) is estimated. Elements
   under `inert` count as unfocusable.
 - Custom Search: modes Contains / Does Not Contain, text (case-insensitive unless "Case
-  Sensitive") or regex, searched in HTML, Page Text, Page Text No Anchors, HTML Head or HTML
-  Body. The column holds the number of matches; Does Not Contain holds 1 when there is none.
-  XPath scopes are not offered yet.
+  Sensitive") or regex, searched in HTML, Page Text, Page Text No Anchors, HTML Head, HTML Body or
+  the elements an XPath finds. The column holds the number of matches; Does Not Contain holds 1 when there is none.
+  Bulk Add makes a search of each line, named after its text or numbered under one name (jar).
+- Searches and extractors need different names and something to look for; at most 100 of each (jar).
+  An AI prompt that reads an extractor or a JavaScript extraction follows it when the list changes.
 - Custom Extraction: XPath, CSSPath (optional attribute) or Regex (first group, else the
   whole match); HTML element, inner HTML, text or function value. Up to 10 values per page,
   one column each ("Name 1", "Name 2"…). The visual extractor is not built.
@@ -324,8 +331,7 @@ and writes one CSV per supported tab, then prints the issues.
   - tap targets under 24×24 px (Target Size; a11y `target-size`, WCAG 2.2 AA);
   - the share of text under 12 px (Illegible Font Size above 40%);
   - content wider than the viewport (Content Not Sized Correctly);
-  - text below the WCAG contrast ratio (a11y `color-contrast`, WCAG 2.0 AA; 4.5:1, or 3:1 for large text);
-  - resources that failed or returned 400 or more (Pages with Blocked Resources).
+  - text below the WCAG contrast ratio (a11y `color-contrast`, WCAG 2.0 AA; 4.5:1, or 3:1 for large text).
   The limits follow Lighthouse and WCAG.
 - **JavaScript tab filters**, in the original's order:
   - "Only in Rendered HTML": absent from the original HTML, present after rendering.
@@ -343,7 +349,7 @@ and writes one CSV per supported tab, then prints the issues.
   - Cookies (Set-Cookie headers).
   - Duplicate Details (exact hash or ≥ the near-duplicate threshold).
   - Structured Data Details, PageSpeed Details and Accessibility Details.
-  - View Source shows the original and rendered HTML side by side.
+  - View Source shows the original and rendered HTML side by side (see "View Source tab").
 - The Spider pages now live in the configuration dialog (next section).
 
 ## Dashboard (from a static reading of the original's layout file, stylesheet and classes)
@@ -443,6 +449,7 @@ and writes one CSV per supported tab, then prints the issues.
 - **URL Rewriting:**
   - Discovered links are rewritten before they are queued and recorded. The start URL is rewritten
     too.
+  - `www.` is added only to a domain without a subdomain (jar), never to an IP address.
   - Normalisation: `www.` and Trailing Slash, each None/Add/Remove (estimated options); Convert
     HTTP to HTTPS; Lowercase discovered URLs. Percent Encoding Mode is disabled.
   - Remove Parameters drops query parameters by name.
@@ -457,7 +464,9 @@ and writes one CSV per supported tab, then prints the issues.
   - The tester shows "Included ({pattern})", "Not Included", "No Includes configured", or
     "Input URL invalid" (and the Exclude equivalents).
   - Exclude › Link Paths: see "Exclude Link Paths".
-- **CDNs** (layout estimated): listed hosts (or URL prefixes) count as internal.
+- **CDNs**: listed hosts (or URL prefixes) count as internal. An entry that is no address keeps OK from
+  saving. The test says whether a URL is internal for a start URL, with the list and Crawl All
+  Subdomains as they are set (jar).
 - **Speed:** Max Threads; Limit URL/s with Max URL/s (default 2.0, estimated), spaced across all
   threads. Auto Throttle: see "Speed".
 - **User-Agent:**
@@ -519,8 +528,7 @@ and writes one CSV per supported tab, then prints the issues.
       works in it, fetching nothing already found. Another file, or one from a newer version, is
       refused and the current crawl stays. Import Recent ▸, Crawl Recent ▸ (start URLs, crawled
       again in spider mode) and Configuration › Profiles › Load Recent ▸ list the last ten, newest
-      first, kept in `recent.json`; the system menu bar is rebuilt when they change. Crawls… and
-      Open Recent (database storage) stay disabled. `crawlcraft --open FILE` (or the file as the
+      first, kept in `recent.json`; the system menu bar is rebuilt when they change. Open Recent is disabled only while the library is empty. `crawlcraft --open FILE` (or the file as the
       only argument), `crawlcraft-cli crawl --save FILE` and the MCP tools `crawl_save` and
       `crawl_open` do the same.
     - New Window starts a second copy of the app.
@@ -549,7 +557,7 @@ and writes one CSV per supported tab, then prints the issues.
       computer's language, or a fixed one), Network (an HTTP proxy with address, port and optional
       user name and password, for the crawl and the browser alike; Use IPv4 only, on by default), Export Filename (a pattern with the
       tokens Date, Date and Time, Domain, Crawl Name and Report Name, an example line and Reset),
-      Storage Mode (memory only; database storage is disabled) and Embedded Browser (find Chrome or
+      Storage Mode (two options: Crawl library, the default, which saves each crawl to a folder you choose, or Memory only) and Embedded Browser (find Chrome or
       Chromium, or use a chosen file; used for JavaScript rendering) and Trusted Certificates
       (add PEM or DER files, one or more certificates each; each is listed with who it was issued
       to, its issuer and its expiry, and can be removed; crawls trust them on top of Mozilla's
@@ -560,7 +568,7 @@ and writes one CSV per supported tab, then prints the issues.
       write folders an AI assistant may use, Downloads unless chosen, the longest reply, and the
       client configuration that starts `crawlcraft-cli mcp` with them, to copy; it warns when the
       CLI isn't next to the app). MCP › Configure opens it; Start and Stop stay disabled because
-      the assistant starts the server itself. Crawl Retention says it's not in this version yet.
+      the assistant starts the server itself.
       The CLI takes `--trust-cert FILE` for the same.
     - `crawlcraft-cli mcp --automation-read-root DIR --automation-write-root DIR` serves the
       crawler over MCP on stdio (craft-libs' craft-mcp-server) and refuses to start without both
@@ -573,7 +581,7 @@ and writes one CSV per supported tab, then prints the issues.
       refused with a hint to ask for less.
     - The settings are kept in `settings.json` in the settings folder; the proxy password is kept
       only until the app quits. The language keeps its own file; choosing System deletes it.
-  - Saved crawls (Crawls…, Close, Rename, Delete, Import, Export) and Scheduling are disabled.
+  - Scheduling is the only File item that is disabled. Saved crawls (Crawls…, Close, Rename, Delete, Import, Export) are enabled.
   - Start, Pause, Stop and Clear are no longer in File (the original has them only on the toolbar).
   - The old Scope menu is gone: Crawl Outside of Start Folder on the Crawl page sets it.
   - Mode items are disabled while a crawl runs.
@@ -637,9 +645,31 @@ and writes one CSV per supported tab, then prints the issues.
     side doesn't have (redirect chains outside the site) falls back to that side's All.
   - Changing the tab, filter or search keeps only the selected rows still shown.
   - The lower window shows at most 5,000 link rows; its Export writes all of them.
+  - Its tables sort by the column that is clicked, the other way round on the next click: empty cells,
+    numbers by value, then texts. Of a longer list of links the first 5,000 in that order are shown. An export
+    keeps the crawl's order.
   - During a crawl the cross-page analysis, the filter counts and the table rows are worked out
     again at most once a second (on a 1,389-URL test crawl one recount took about 18 ms). They
     used to be worked out every frame, which made the window lag on bigger sites.
+
+### Columns of the main tabs (jar: the column lists and column classes)
+
+- A tab's columns stand in the original's order (`crates/core/src/columns.rs`). Response Codes, Content and JavaScript
+  have other columns for some filters: the robots.txt filters show the matched line, a title filter both versions of
+  the title, Low Content the word count.
+- What a page can have several of gets as many columns as the crawl's pages need, at most: 2 titles, H1s, H2s,
+  canonicals, pagination links and meta refreshes; 20 descriptions, keywords and robots tags; 30 structured data types
+  and features; 500 hreflang entries. A width and the sort stay with their column when the others change.
+- Filters for duplicates open sorted, so that equal ones stand together: by the first title, description, keywords, H1
+  or H2, by the card's title or description, Exact Duplicates by hash and Near Duplicates by the closest match, the
+  highest first (jar). A sort the user picked stays instead while its column does.
+- % of Total: the unique inlinks over the site's HTML pages that answered 200. Folder Depth: the folders in the path.
+  Text Ratio: the body text's characters over all of the HTML's. The unique JS counts are links only the rendered page has.
+- Redirect URL and Redirect Type are of what sends the visitor on first: HTTP, HSTS, an HTTP refresh or a meta refresh.
+- **Our extras**, after the original's: status and alt text in Images, sitemap counts in Sitemaps, the formats and
+  parse errors in Structured Data, the viewport in Mobile.
+- **Not yet:** canonical, pagination and hreflang links of the HTTP `Link` header, hreflang of XML sitemaps, PDF details,
+  response header columns, image dimensions, choosing columns with the "+".
 
 ## App identity on macOS
 
@@ -747,7 +777,7 @@ From a static reading of the original's robots.txt classes and settings. `crates
   an empty one blocks nothing. It isn't read when robots.txt is ignored. It can start from the site's
   file, and a path is tested as it is typed, with the deciding line.
 - **Matched Robots.txt Line:** the line that blocks a URL, with its number, in Response Codes and URL
-  Details. The original shows the column only in its Blocked filter.
+  Details. The column shows in the three robots.txt filters, as in the original.
 
 ## Percent Encoding Mode
 
@@ -781,6 +811,9 @@ From a static reading of the original's robots.txt classes and settings. `crates
   URL), Self Referencing Meta Refresh (only while it is respected), Client Error, Server Error.
 - A page with none of them can have several of: Canonicalised, noindex (or `none`), Unavailable After.
   They are joined with a comma, and segments and the dashboard count the page under each.
+- Our choice: Google's own directives count too. A `<meta name="googlebot">` is read like `robots`, and a
+  `googlebot:` prefix in a meta or X-Robots-Tag directive (`googlebot: noindex`) applies to the page. The prefix
+  covers only the directive it is written before, up to the next comma. Other agents' prefixes are ignored.
 - Unavailable After: the date of the `unavailable_after` directive has passed. It is read as ISO 8601
   or as day, month name and year; without a time the day's end counts, without a zone UTC.
 - Directives count for files that aren't HTML too, from their X-Robots-Tag.
@@ -897,8 +930,13 @@ when a Retry-After is over two minutes (on).
   `.bin` to any other, so a file doesn't take the name of a folder (`/api` and `/api/items`). A
   query becomes a short hash in the name (`list_q1a2b3c4d.html`). Every part keeps only letters,
   digits and `.-_`, `.` and `..` parts are dropped, and Windows device names get a `_` in front
-  (`_CON.html`). Two URLs that still come to one name (`/about` and `/about.html`) share the file;
-  the last one fetched stays. Links in the saved pages aren't rewritten.
+  (`_CON.html`). Links in the saved pages aren't rewritten.
+- Our choice: two URLs that come to one name (`/about` and `/about.html`, `/a+b` and `/a_b`, names cut
+  at 120 characters, `/About` and `/about`, compared without case for macOS and Windows) don't share a
+  file. The crawl remembers which URL each saved path belongs to: the first keeps the plain name, a later
+  one gets the first free marked name (`about~2.html`, then `~3`). No plain name keeps a `~` from the
+  address, so a marked name can't be another URL's plain one. A URL crawled again keeps its path.
+  Exporting page files in bulk names them the same way.
 - A file is written beside its place and moved there when complete, so an earlier copy isn't lost
   to a failed write. A file that can't be written, or a body that can't be read, doesn't stop the
   crawl; the status bar shows how many failed and the first reason, after the last command's result.
@@ -1000,6 +1038,7 @@ when a Retry-After is over two minutes (on).
   and ids, one a line. Text is content when it's inside an included element (anywhere in the
   body when nothing is included) and inside no excluded one, so an exclusion wins. The default
   excludes `nav` and `footer`.
+- Images' alt text counts only when asked; elements marked `hidden` count unless turned off (jar).
 - Our choice: tags ignore case; classes and ids are matched whole and by case, as in CSS, and may
   be written with their `.` or `#`.
 - Read by the word count, Low Content Pages, readability, near duplicates and the JavaScript tab's
@@ -1022,7 +1061,7 @@ when a Retry-After is over two minutes (on).
 - Only internal HTML pages answered with a 2xx are compared, and only pairs sharing a band of
   values. Bands are 4 values long, or 2 or 1 at lower thresholds, so a pair alike enough always
   shares one. A band shared by 500 pages or more is passed over: large sets of nearly identical
-  pages can be missed. Duplicate Details compares the selected page with every other, so it can
+  pages can be missed. Duplicate Details compares a selected page with every other, so it can
   list near duplicates the filter and its columns missed this way.
 - A change works the analysis out again at once, without a new crawl.
 
@@ -1062,7 +1101,8 @@ own words, unless marked as our choice.
 - Configuration › Content › Markdown: Save Pages as Markdown (off) with a folder, and what to keep:
   links, images and tables (all on). Each internal HTML page answered with a 2xx that has content
   is saved as it's crawled, under the same host and path as Archive Website would use, with the
-  extension `.md`; in JavaScript mode, as rendered. `/about` and `/about.html` share a file.
+  extension `.md`; in JavaScript mode, as rendered. Two URLs that come to one name get their own
+  files, as in Archive Website (`about.md`, `about~2.md`).
 - A file starts with a front matter block holding the page's title and address. Then comes the text
   of the Content Area as CommonMark: headings, paragraphs, lists, quotes, code blocks, rules,
   emphasis and line breaks. Links and images get full addresses. A page without content gets no
@@ -1072,8 +1112,8 @@ own words, unless marked as our choice.
     lists or other tables is taken as layout and written as plain blocks.
   - Raised and lowered text keeps its HTML tags (`2<sup>7</sup>`), as Markdown has none for it.
   - A link around whole blocks is written after them, as `<address>`.
-  - Scripts, forms' fields, media, frames and elements marked `hidden` are left out. Elements
-    hidden by a style aren't known, so their text is written.
+  - Scripts, forms' fields, media and frames are left out, and elements marked `hidden` unless
+    asked for (jar). Elements hidden by a style aren't known, so their text is written.
 - Files that can't be written are counted in the status bar together with Archive Website's. The
   MCP server refuses a folder outside its write folders.
 
@@ -1257,7 +1297,18 @@ Ours: the API key is sent in a header, never in the address, is kept in memory o
 from the environment variable `CRAWLCRAFT_PAGESPEED_KEY`. Not there yet: running Lighthouse on this
 computer.
 
-PageSpeed Details (lower tab) and the reports (Reports › PageSpeed):
+PageSpeed Details (lower tab), for one selected page (layout, groups and order from the jar):
+
+- A tree with Name and Value beside a table. The groups are the summary, the two of real visitors, the
+  test load, Insights and Diagnostics. The last two hold the audits the page fails, the worst score
+  first, with a red mark for a score under 50 and an orange one from 50, and are open at first.
+- Only the measurements ticked in the settings are listed; one without a number says so.
+- An audit's value is what it measured (main thread, JavaScript, request chain, DOM size, page size) or
+  what it could save (ours; the original repeats the report's English text).
+- The table lists what the picked audit found, with only the columns it fills. Export writes those rows.
+- The measurements that belong to one audit are in the PageSpeed tab only.
+
+The reports (Reports › PageSpeed), and the tab's table:
 
 - Each failed audit's table, checklist or tree of requests is read into lines with the same columns:
   item, size, savings in bytes and ms, time, and the rest of the report's own columns as text. At
@@ -1390,6 +1441,197 @@ From the original's settings classes, its texts and its checker's bytecode; the 
   crawled itself (its URL ends in `/`) shows that URL's columns. Our choice: the tree is in name
   order (folders before pages); a column sort applies to the list view only.
 
+## Choosing the main table's columns
+
+- The "+" at the end of the header opens a menu: a window to arrange the columns, a reset, and a tick
+  box for every column, which stays open while ticking. A numbered series (Title 1, Title 2...) has one
+  line (jar).
+- The window has the hidden columns on the left and the visible ones on the right, each with a search
+  field. Buttons move the selected ones or all of them across, and the visible ones to the start, up,
+  down or to the end; two more undo the window's changes and bring back the usual columns. A
+  double-click moves a column across, Alt with the up and down arrows moves it in its list. What is
+  shown again goes to the end. Every change counts at once (jar).
+- Dragging a heading moves its column (jar).
+- Order, hidden columns and widths are kept between starts in `columns.json`, apart for the list and the
+  tree, and for filters that have columns of their own (jar). A column that wasn't there before
+  comes after the one it usually follows; a later one of a series is hidden when the first is.
+- Exports, the MCP server and the lower URL Details tab keep every column, whatever the table shows.
+- Ours: the last visible column can't be hidden, the tree's Path and URLs columns stay first, and the
+  window's lists have no dragging.
+
+## Searching the main table
+
+- A plain text finds the addresses that contain it, in any letter case. A text written as rules finds the URLs the
+  rules hold for, in any column: `[Address] Contains 'shop' And [Word Count] Less Than '200'` (jar).
+- Rules: a column's name in brackets, an operator and a text in quotes. Operators are those of the segments, in words or
+  as a sign (`~ = { } : > <`), and `Is Empty`. `Not` or `!` goes before the column or the operator, `^` before the text
+  makes letter case count, `And` or `&` binds closer than `Or` or `|`, and a backslash goes before a quote or a
+  bracket. Names are those on the screen, or the English ones (jar; brackets in pairs need no backslash, ours).
+- The mark in the field says what the text is: nothing, a text, rules, or a mistake, with the reason in its tooltip. With
+  a mistake every row is shown. A text that doesn't start with a whole rule is a plain one (jar).
+- The button in the field opens Advanced Table Search: the rule editor of the segments, with the columns the table shows.
+  OK writes the rules into the field (jar).
+- Ours: the table follows while typing (the original waits for Enter), and rules may be about a hidden column.
+
+## Site Structure and Response Times tabs
+
+From the original's panel classes and texts.
+
+- Site Structure: the internal URLs as sites, folders and files, with the URLs at or under each. The view
+  adds columns: Indexability (the default), Indexability Status, Response Codes or Crawl Depth. Most URLs
+  come first, and it opens to the second level. Two buttons open or close a level; a folder opened or
+  closed by hand stays so until then.
+- Every column sorts folders among their neighbours (the original sorts by URLs only). A click on a URL
+  that was crawled selects it in the main table (ours). The context menu shows the folder in the Internal
+  tab's tree view. Export writes every folder and file, whatever is open (ours).
+- Crawl depth, below it: a chart or a table of the internal URLs at each depth, 0 to 9, then 10 and more.
+  A 2xx answer counts only when it is HTML; any other answer counts whatever its type. The chart splits
+  each bar by kind of answer.
+- Response Times: the internal URLs of any type that answered, in ranges of one second up to 10 and over,
+  with their share, the average and a chart.
+- The Dashboard's Crawl Depth and Response Times graphs show the same counts.
+
+## SERP Snippet tab
+
+- The page as a search result, a table of its numbers and a form (jar). No export, search or count.
+- Widest texts in pixels, and font sizes (jar):
+
+  | Device | Title | URL | Description | Fonts: title, URL, description |
+  | --- | --- | --- | --- | --- |
+  | Desktop | 561 | 340 | 985 | 20, 14, 14 |
+  | Mobile, Tablet | 583 | 226 | 1020 | 20, 12, 14 |
+
+- Title and description: spaces put together, cut between words, " ..." after a cut. The URL reads as
+  scheme and host, then the path's parts with "›" between them.
+- The table has characters (length, displayed, truncated) and pixels (length, available, remaining).
+  Truncated and remaining are red when something is cut, else green.
+- Editing the title or description changes the crawl's results: tables, filters and the SERP Summary
+  report have the new text. Revert Changes brings back what the page had when it was selected; after
+  another URL is selected the change stays (jar). An edit is put in the results when its field is
+  left, not at each key (ours: the analysis runs again each time).
+- Keywords: whole words in any case, shown in bold; they don't change the cut. The description prefix
+  (80 characters at most) takes room from the description, the rich snippet line doesn't (jar).
+- The site's icon isn't loaded; the circle has the host's first letter (ours).
+
+## Rendered Page tab
+
+- While a page is rendered, each request is checked first (jar). Not loaded: files robots.txt
+  disallows, when it's respected; what Exclude names; kinds of files the crawl doesn't check;
+  `/favicon.ico`.
+- The table has the files the page asked for, each address once: Blocked Resources (chosen first) or All
+  Resources, beside the screenshot (jar). Blocked: the answer is neither 2xx nor 3xx (jar), so also
+  files with no answer and those robots.txt disallows. The "Pages with Blocked Resources" filter and
+  export go by the same rule.
+- Left out: requests the page stopped itself, those still running when it was read, and files the
+  configuration keeps from loading. At most 2,000 are kept for a page (ours).
+- The original shows the crawl's own record of each file; here it's what the browser got, so a file
+  that isn't in the crawl is listed too (ours).
+- A screenshot too tall to be seen whole is shown by its width and scrolled (ours). Its
+  context menu saves it, as PNG (the original saves JPG).
+
+## HTTP Headers and Cookies tabs, and empty link tables
+
+- HTTP Headers has two tables, the request's headers and the response's, each Header Name and Header Value;
+  the response's begin with Status and Status Code. The context menu copies a name or a value (jar).
+- The request's headers are those that went over the network. The values of those that hold a password, a
+  key or a cookie are not kept, and the table says so (ours).
+- Cookies lists the cookies of every selected URL, with its address (jar).
+- A cookie's expiry is how long it lasts from the response on, in the largest of days, hours, minutes and
+  seconds that fits; or that it ends with the session, or at once (jar). It is counted from the response's
+  `Date`; without one, `Expires` is shown as written (ours). `Max-Age` goes before `Expires` (RFC 6265, 5.3).
+- Both tabs say when the configuration doesn't keep what they show. Inlinks and Outlinks, when empty, list
+  what the reason may be (jar).
+
+## Chrome Console Log tab
+
+- Level, Description, Occurrences, Stack Trace, Issue URL and Address, for every selected URL (jar).
+- Equal entries of a page are one row that counts them; the JavaScript tab's numbers count each occurrence.
+  Order: errors, warnings, info, debug, Chrome issues, then by text (jar).
+- The places in a message (`%s`, `%d`, `%i`, `%f`, `%o`, `%O`) are filled in and `%c` styles dropped (jar).
+- Stack Trace is the first place in the script: function, line, column; Issue URL the file it is in (jar).
+  We count lines and columns from 1, as the browser shows them (ours).
+- Messages about files the crawl refused to load are left out (jar).
+- A Chrome issue shows its kind and the reasons among its details (ours).
+
+## N-grams tab
+
+- Counts runs of 1 to 6 words over the selected URLs: N-gram, Total, Density and one column for each
+  source (jar). Sorted by Body Text, most first. A filter shows one source's n-grams.
+- Sources: the content area's text; that text without its links; H1 and H2; titles; anchor and alt texts of
+  followed inlinks (jar). Total adds body, titles, anchors and alts: the others are body text already (jar).
+- Density is the body text's count over all n-grams of that length in the body text (jar).
+- A sentence ends at a line end, or at `.`, `?` or `!` with a space after it; no n-gram goes over it (jar).
+  Brackets, quotes and commas are left out; words are lower case and cut after 50 characters (jar).
+- Single words have only letters, and stop words of the page's language (English when it has none) are left
+  out; longer runs keep every word (jar). Our stop words are the Stopwords ISO lists. Turkish and
+  Azerbaijani are written in lower case with their own rules for I and İ (ours).
+- Unlinked: each link takes one use of each n-gram in its text. We compare whole words (ours; the original
+  also finds parts of words).
+- Beside it: the pages that use the picked n-grams, with their inlinks, depth and link score, or a word
+  cloud of the 100 most used, 8 to 80 points on a linear scale (jar). In a small window the largest is smaller,
+  so that all of them fit (ours).
+- Needs the kept HTML (jar).
+
+## Accessibility Details tab
+
+- A tree of Fail, Incomplete, Not Applicable and Pass for the selected URLs, each with its rules: Issue,
+  Guidelines and Impact. The first two start open. Rules are sorted by impact, the worst first, then by
+  guideline (jar).
+- Beside it the address and the place (a CSS selector) of every element the picked rule names, with a link
+  to the rule's help (jar).
+- A place's menu shows the element in a browser window, with a frame around it, or marked in View Source
+  (jar: in the browser, and in the rendered HTML).
+- Impact, and whether a broken rule is a failure or needs a person's review, follow the rule catalogue
+  the original reports against (axe-core's published rule list, 4.14). The tab's filters count both (jar).
+- The places are read from the kept HTML when a rule is picked. Contrast and target size are measured in
+  the browser, so their places (100 a page at most) are kept with the page (ours).
+- Not Applicable is worked out from what each rule is about (ours). Rules we don't run aren't listed.
+
+## Structured Data Details tab
+
+- A tree of the page's items and their properties, beside the issues of the picked row: validation type,
+  severity and details (jar). The blocks that can't be read come first (ours).
+- A row with a problem has a mark, and so has one that holds such a row (jar). A search keeps the rows
+  that a match is in (ours).
+- A JSON-LD block that can't be read shows why, and that it wasn't checked (jar).
+- Show JSON-LD, there and in the tree's context menu, opens the block's text in a window: Prettify, Copy
+  and Open in JSON-LD Playground (jar). Prettify keeps the order the text has and works on broken JSON
+  too. The playground gets the text after the `#` of its address, which a browser doesn't send; over
+  100 KB the button is off (ours).
+
+## Duplicate Details tab
+
+- A row for each duplicate of each selected page, the closest first: both addresses, the similarity, and
+  the duplicate's indexability and its status (jar); the kind of duplicate is ours. Exact duplicates
+  count as 100% (jar).
+- Beside the table, the text of both pages by the content area, the rendered page's when there is one,
+  with the words that differ marked; white space makes no difference (jar). Both sides scroll
+  together, each under its address (jar).
+- With up to 20 pages selected, each is compared with every other page. With more, the pairs are found
+  as for the Near Duplicates filter. The table shows 5,000 rows at most; Export writes all (ours).
+
+## Image Details tab: the picture
+
+- Beside the table, the picture at the selected row's address (jar). It's fetched when the row is
+  selected, with the crawl's settings (jar), and follows redirects (ours). Rows with several addresses
+  selected show none (jar).
+- PNG, JPEG, GIF (its first frame), WebP, BMP and ICO are shown. SVG and AVIF aren't; the pane says why
+  a picture can't be shown.
+
+## View Source tab
+
+- A choice of HTML, Visible Content or Markdown, a Show Differences button, and the original beside the
+  rendered page, each with a search (count, next, previous, Enter) and an export (jar). The rendered
+  side is shown when the crawl renders or the page has rendered HTML (ours).
+- Show Differences needs both sides. HTML is compared with a line for each element, since many pages
+  are written in one line; three unchanged lines stay around each change (ours). A comparison that
+  takes over half a second gives a coarser result (ours).
+- Visible Content and Markdown are made as the bulk exports make them: the content area and the
+  Markdown page's options apply.
+- Markdown has a preview (jar). It shows headings, lists, quotes, code, tables, bold and links;
+  pictures show their alternative text (ours).
+- A search lists 10,000 places at most (ours).
+
 ## Issues tab layout
 
 - A bar with Export, a choice between the issues found in the crawl and every issue checked
@@ -1399,10 +1641,20 @@ From the original's settings classes, its texts and its checker's bytecode; the 
 - The table's Issue Type and Issue Priority cells carry a mark with their name: a red circle
   with "!" for an issue, an amber triangle for a warning, a blue circle with "i" for an
   opportunity; a ring with an arrow up (high), a bar (medium) or an arrow down (low). Headers
-  sort. The row menu disables an issue (it moves to Disabled) or enables it again; Copy puts the
-  selected issue's line on the clipboard.
-- Our choices: the reset button clears the search, the type shown and the disabled issues;
-  disabled issues are kept for the session only.
+  sort. Copy in the row menu puts the selected issues' lines on the clipboard.
+- Below the table, behind an edge that can be dragged: Copy, the selected issue's name and a choice
+  between Details (what it means, how to fix it, a link to read more) and Graph (the graph of the
+  issue's tab, as in the Overview). It explains one issue; with none or several selected it says so
+  (jar). The texts are our own, in `crates/engine/data/issue-help.tsv`.
+- Reports › Issues Overview: both exports have the columns Issue Name, Issue Type, Issue Priority,
+  URLs, % of Total, Description, How To Fix and Help URL. All Issues lists those not found too (jar).
+- The row menu works on every selected issue: disable or enable it, set its type or priority, or go
+  back to the defaults. The red button undoes every change, after a question (jar).
+- The changes are part of the configuration, so a profile and a saved crawl keep them, and opening a
+  crawl brings its own (jar, `seo.spider.config.IssueOverridesConfig`). They need no new crawl.
+- A disabled issue is left out of the Issues tab, the counts, the Dashboard, the segments' counts and
+  every export of issues. Its URLs stay in their tab's filter (jar). The Disabled list shows it whether
+  it was found or not (ours).
 
 ## Advanced switches: srcset, fragments, HTML validation, assume HTML
 

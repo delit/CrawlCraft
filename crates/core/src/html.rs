@@ -170,10 +170,14 @@ impl OpenElements<'_> {
         }
     }
 
+    /// Whether this element is no content, wherever it is.
+    fn leaves_out(&self, name: &str, attrs: &[(String, String)]) -> bool {
+        self.content.leaves_out(name, attr(attrs, "class").as_deref(), attr(attrs, "id").as_deref(), attr(attrs, "hidden").is_some())
+    }
+
     fn open(&mut self, name: &str, attrs: &[(String, String)], label: &str) {
-        let (class, id) = (attr(attrs, "class"), attr(attrs, "id"));
-        let included = self.content.include.picks(name, class.as_deref(), id.as_deref());
-        let excluded = self.content.exclude.picks(name, class.as_deref(), id.as_deref());
+        let included = self.content.include.picks(name, attr(attrs, "class").as_deref(), attr(attrs, "id").as_deref());
+        let excluded = self.leaves_out(name, attrs);
         self.included += usize::from(included);
         self.excluded += usize::from(excluded);
         *self.tags.entry(name.to_string()).or_default() += 1;
@@ -278,6 +282,8 @@ pub struct Scanned {
     pub protocol_relative: u32,
     /// Sentences and syllables in the body text, for the reading-ease score.
     pub sentences: usize,
+    /// The body text's share of the HTML's characters, in percent.
+    pub text_ratio: f32,
     pub syllables: usize,
     pub lorem_ipsum: bool,
     /// `id` attributes and `<a name>` values: the page's bookmarks.
@@ -437,6 +443,15 @@ pub fn scan_with(html: &str, rules: ScanRules<'_>) -> Scanned {
                 let body_end = find_ci(html, i, &close_tag).unwrap_or(b.len());
                 i = body_end;
             } else {
+                if place.content.alt_text
+                    && matches!(name.as_str(), "img" | "amp-img")
+                    && place.in_content()
+                    && let Some(alt) = attr(&attrs, "alt")
+                    && !place.leaves_out(&name, &attrs)
+                {
+                    cap.content.push(' ');
+                    cap.content.push_str(&alt);
+                }
                 let before = (out.links.len(), out.protocol_relative, out.empty_hrefs);
                 open(&name, &attrs, &mut cap, &mut out, &mut in_head);
                 if placed.left_out {
@@ -494,6 +509,8 @@ pub fn scan_with(html: &str, rules: ScanRules<'_>) -> Scanned {
     out.short_text = (content.len() < SHORT_PAGE_WORDS).then(|| collapse(&cap.content));
     out.syllables = content.iter().map(|w| syllables(w)).sum();
     out.sentences = sentence_count(&cap.content);
+    let read: usize = body_text.split_whitespace().map(|w| w.chars().count() + 1).sum();
+    out.text_ratio = read.saturating_sub(1) as f32 * 100.0 / html.chars().count().max(1) as f32;
     out.lorem_ipsum = body_text.to_lowercase().contains("lorem ipsum");
     out.minhash = minhash(&content);
     out.amp.doctype_html = html.trim_start().get(..15).is_some_and(|d| d.eq_ignore_ascii_case("<!doctype html>"));
@@ -509,14 +526,28 @@ pub(crate) fn tag_body(tag: &str) -> &str {
 
 pub(crate) fn tag_end(b: &[u8], from: usize) -> usize {
     let mut quote: Option<u8> = None;
+    // Right after the `=` of an attribute, where a quoted value may start.
+    let mut value_start = false;
+    // Inside an unquoted value, which runs to whitespace or `>`.
+    let mut unquoted = false;
     let mut j = from;
     while j < b.len() {
         let c = b[j];
         match quote {
             Some(q) if c == q => quote = None,
             Some(_) => {}
-            None if c == b'"' || c == b'\'' => quote = Some(c),
             None if c == b'>' => return j + 1,
+            None if c.is_ascii_whitespace() => unquoted = false,
+            None if unquoted => {}
+            None if value_start && (c == b'"' || c == b'\'') => {
+                quote = Some(c);
+                value_start = false;
+            }
+            None if value_start => {
+                value_start = false;
+                unquoted = true;
+            }
+            None if c == b'=' => value_start = true,
             None => {}
         }
         j += 1;
@@ -621,10 +652,18 @@ fn open(name: &str, attrs: &[(String, String)], cap: &mut Captures, out: &mut Sc
             }
             cap.title = Some(String::new());
         }
-        "h1" => cap.h1 = Some(String::new()),
-        "h2" => cap.h2 = Some(String::new()),
+        "h1" => {
+            if let Some(t) = cap.h1.replace(String::new()) {
+                out.h1.push(collapse(&t));
+            }
+        }
+        "h2" => {
+            if let Some(t) = cap.h2.replace(String::new()) {
+                out.h2.push(collapse(&t));
+            }
+        }
         "h3" | "h4" | "h5" | "h6" => cap.minor = Some(String::new()),
-        "base" => out.base_href = attr(attrs, "href"),
+        "base" if out.base_href.is_none() => out.base_href = attr(attrs, "href"),
         "meta" => meta(attrs, out, *in_head),
         "link" => link_tag(attrs, out, *in_head),
         "a" => {
@@ -799,7 +838,7 @@ fn meta(attrs: &[(String, String)], out: &mut Scanned, in_head: bool) {
                 out.meta_descriptions.push(collapse(&content));
             }
             "keywords" => out.meta_keywords.push(collapse(&content)),
-            "robots" => out.meta_robots.push(collapse(&content)),
+            "robots" | "googlebot" => out.meta_robots.push(collapse(&content)),
             "fragment" => out.meta_fragment |= content.trim() == "!",
             _ => {}
         }
@@ -910,18 +949,10 @@ fn syllables(word: &str) -> usize {
     n.max(1)
 }
 
-/// Sentences in the body text: runs of `.`, `!` or `?` that end a word, at least one.
+/// Sentences in the body text: what stands between `.`, `?`, `!`, `:` and line ends, blank parts
+/// left out; at least one. The original counts the same way, so `3.14` ends a sentence too.
 fn sentence_count(text: &str) -> usize {
-    let mut n = 0;
-    let mut prev_end = false;
-    for c in text.chars() {
-        let end = matches!(c, '.' | '!' | '?');
-        if end && !prev_end {
-            n += 1;
-        }
-        prev_end = end;
-    }
-    n.max(1)
+    text.split(['.', '?', '!', ':', '\n', '\r']).filter(|s| !s.trim().is_empty()).count().max(1)
 }
 
 /// Collapses runs of whitespace into single spaces and trims the ends. Characters that only say
@@ -960,6 +991,19 @@ mod tests {
         };
         let s = scan_with(html, ScanRules { excluded: Some(&test), position: None, content: None });
         (s.links.into_iter().map(|l| l.href).collect(), asked.into_inner())
+    }
+
+    #[test]
+    fn the_text_ratio_is_the_shown_characters_over_all() {
+        let html = "<html><head><title>no</title><script>var x;</script></head><body><p>caf\u{e9}</p> <p>now</p></body></html>";
+        let wanted = 8.0 * 100.0 / html.chars().count() as f32;
+        assert!((scan(html).text_ratio - wanted).abs() < 0.001, "{}", scan(html).text_ratio);
+    }
+
+    #[test]
+    fn the_first_base_with_an_href_wins() {
+        assert_eq!(scan(r#"<base href="/en/"><base target="_blank"><base href="/fr/"><a href="x">x</a>"#).base_href.as_deref(), Some("/en/"));
+        assert_eq!(scan(r#"<base target="_blank"><base href="/en/">"#).base_href.as_deref(), Some("/en/"));
     }
 
     #[test]
@@ -1020,9 +1064,10 @@ mod tests {
         let only = ContentArea {
             include: ElementList { ids: list(&["#post"]), ..ElementList::default() },
             exclude: ElementList { classes: list(&["ad"]), ..ElementList::default() },
+            ..ContentArea::default()
         };
         assert_eq!(read(&a, &only).word_count, 6, "only what's included, less what's excluded in it");
-        let everything = ContentArea { include: ElementList::default(), exclude: ElementList::default() };
+        let everything = ContentArea { exclude: ElementList::default(), ..ContentArea::default() };
         assert_eq!(read(&a, &everything).word_count, 2 + 8 + 7 + 1);
         let upper = ContentArea { include: ElementList { elements: list(&["NAV"]), ..ElementList::default() }, ..everything };
         assert_eq!(read(&a, &upper).word_count, 2, "tags ignore case");
@@ -1030,6 +1075,11 @@ mod tests {
         let words = |body: &str, area: &ContentArea| read(&format!("<html><body>{body}</body></html>"), area).word_count;
         assert_eq!(words("<nav/>menu</nav>main", &default), 1, "a slash doesn't close an HTML element");
         assert_eq!(words("<div><nav>menu</div>main", &default), 1, "an unclosed element ends with the one around it");
+        let closed_tab = r#"main <div hidden>closed tab</div><img alt="red shoes" src=a><nav><img alt=logo src=b></nav><img hidden alt=c src=c>"#;
+        assert_eq!(words(closed_tab, &default), 3, "hidden elements count, alt text doesn't");
+        assert_eq!(words(closed_tab, &ContentArea { hidden: false, ..default.clone() }), 1);
+        assert_eq!(words(closed_tab, &ContentArea { alt_text: true, ..default.clone() }), 3 + 2 + 1, "not in what's left out");
+        assert_eq!(words(closed_tab, &ContentArea { alt_text: true, hidden: false, ..default.clone() }), 1 + 2);
         let icons = ContentArea { exclude: ElementList { classes: list(&["icon"]), ..ElementList::default() }, ..ContentArea::default() };
         assert_eq!(words(r#"<svg><g class="icon"/><text>label</text></svg>main"#, &icons), 2, "but it closes an SVG one");
         assert_eq!(words("<div class='icon\u{a0}set'>a</div><div class='big\ticon'>b</div>main", &icons), 2, "classes split as HTML splits them");
@@ -1061,6 +1111,12 @@ mod tests {
             assert!(got.contains(&want), "{want:?} in {got:?}");
         }
         assert_eq!(&*rules.link_position("/html[@class='no-js w-1/2']/head[@id='h']/script"), "Head", "with attributes on the way");
+    }
+
+    #[test]
+    fn googlebot_meta_robots_count_like_robots() {
+        let s = scan(r#"<html><head><meta name="googlebot" content="noindex"></head></html>"#);
+        assert_eq!(s.meta_robots, vec!["noindex".to_string()]);
     }
 
     #[test]
@@ -1117,6 +1173,18 @@ mod tests {
         assert!(hrefs.contains(&"/one") && hrefs.contains(&"i.png") && !hrefs.contains(&"/no"));
         assert!(s.links.iter().any(|l| l.href == "/one" && l.nofollow));
         assert!(s.word_count >= 5);
+    }
+
+    #[test]
+    fn a_heading_left_open_by_the_next_one_keeps_its_text() {
+        assert_eq!(scan("<h1>Shop<h1>Shoes</h1>").h1, vec!["Shop", "Shoes"]);
+        assert_eq!(scan("<h2>Men<h2>Women</h2>").h2, vec!["Men", "Women"]);
+    }
+
+    #[test]
+    fn sentences_are_the_parts_between_the_marks_that_end_them() {
+        assert_eq!(sentence_count("One. Two! Three?... Four: five"), 5);
+        assert_eq!((sentence_count("No mark"), sentence_count("...")), (1, 1));
     }
 
     #[test]

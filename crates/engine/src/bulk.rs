@@ -331,17 +331,17 @@ impl Bulk {
             Bulk::Links(TabId::Links, _) => empty_anchors(c),
             Bulk::Links(TabId::Sitemaps, filter) => in_sitemaps(c, filter),
             Bulk::ResponseHeaders => headers(d),
-            Bulk::Cookies => cookies(d),
+            Bulk::Cookies => reports::cookies_of(d.records.iter()),
             Bulk::Structured(filter) => reports::structured_items(d, |r| c.shows(TabId::StructuredData, filter, r)),
             Bulk::ExactDuplicates => exact_duplicates(c),
             Bulk::NearDuplicates => near_duplicates(c),
-            Bulk::LanguageErrors => reports::build(Report::LanguageErrors, d, c.analysis, &c.config.thresholds, c.counts),
-            Bulk::LanguageSummary => reports::build(Report::LanguageErrorsSummary, d, c.analysis, &c.config.thresholds, c.counts),
+            Bulk::LanguageErrors => reports::build(Report::LanguageErrors, d, c.analysis, c.config, c.counts),
+            Bulk::LanguageSummary => reports::build(Report::LanguageErrorsSummary, d, c.analysis, c.config, c.counts),
             Bulk::BlockedResources => {
-                let failed = |r: &PageRecord| r.js.iter().flat_map(|j| &j.failed_urls).map(|u| vec![r.address.clone(), u.clone()]).collect::<Vec<_>>();
+                let failed = |r: &PageRecord| r.js.iter().flat_map(|j| j.blocked_urls()).map(|u| vec![r.address.clone(), u.clone()]).collect::<Vec<_>>();
                 Table { rows: d.records.iter().flat_map(failed).collect(), ..Table::new(&["Source", "Destination"]) }
             }
-            Bulk::JavaScriptIssues => javascript_issues(d),
+            Bulk::JavaScriptIssues => reports::console_of(d.records.iter(), true),
             Bulk::Violations(filter) => violations(c, filter),
             _ => Table::default(),
         }
@@ -511,19 +511,6 @@ fn headers(d: &CrawlData) -> Table {
     Table { rows, ..t }
 }
 
-/// Every cookie every response set.
-fn cookies(d: &CrawlData) -> Table {
-    let yes_no = |b: bool| if b { "True" } else { "False" }.to_string();
-    let mut t = Table::new(&["Address", "Cookie Name", "Cookie Value", "Domain", "Path", "Expiry", "Secure", "HttpOnly", "SameSite"]);
-    for r in &d.records {
-        for k in r.cookies() {
-            let domain = if k.domain.is_empty() { r.base().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default() } else { k.domain };
-            t.rows.push(vec![r.address.clone(), k.name, k.value, domain, k.path, k.expiry, yes_no(k.secure), yes_no(k.http_only), k.same_site]);
-        }
-    }
-    t
-}
-
 /// Every page with each page that has the same text.
 fn exact_duplicates(c: &Crawl<'_>) -> Table {
     let pages: Vec<&PageRecord> = c.data.records.iter().filter(|r| c.shows(TabId::Content, FilterId::ExactDuplicates, r)).collect();
@@ -548,19 +535,10 @@ fn near_duplicates(c: &Crawl<'_>) -> Table {
         near.entry(&b.address).or_default().push((alike, &a.address));
     });
     let mut t = Table::new(&["Address", "Near Duplicate Address", "Similarity"]);
-    for r in records {
+    for r in records.iter() {
         let mut others = near.remove(r.address.as_str()).unwrap_or_default();
         others.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(b.1)));
         t.rows.extend(others.into_iter().map(|(alike, o)| vec![r.address.clone(), o.to_string(), format!("{:.2}", alike * 100.0)]));
-    }
-    t
-}
-
-fn javascript_issues(d: &CrawlData) -> Table {
-    let mut t = Table::new(&["Address", "Level", "Description"]);
-    for r in &d.records {
-        let found = r.js.iter().flat_map(|j| &j.console).filter(|e| matches!(e.level.as_str(), "error" | "warning" | "issue"));
-        t.rows.extend(found.map(|e| vec![r.address.clone(), e.level.clone(), e.text.clone()]));
     }
     t
 }
@@ -573,7 +551,7 @@ fn violations(c: &Crawl<'_>, filter: FilterId) -> Table {
     };
     let mut t = Table::new(&["Issue", "Address", "Guidelines", "Elements"]);
     for (i, rule) in a11y::RULES.iter().enumerate().filter(|(i, rule)| wanted(*i as u16, rule.level)) {
-        for r in &c.data.records {
+        for r in c.data.records.iter() {
             let elements: u32 = r.audit.a11y.iter().filter(|(at, _)| usize::from(*at) == i).map(|(_, n)| n).sum();
             if elements > 0 {
                 t.rows.push(vec![rule.label.into(), r.address.clone(), rule.level.label().into(), elements.to_string()]);
@@ -598,14 +576,15 @@ fn new_folder(path: &Path, replace: bool) -> Result<(), String> {
 fn pages(c: &Crawl<'_>, what: PageFile, folder: &Path) -> Result<usize, String> {
     new_folder(folder, c.replace)?;
     let area = c.config.content_area.cleaned();
-    // The options of the Markdown page say what to keep, whether or not it saves pages too.
     let options = &c.config.markdown;
     let mut n = 0;
+    let mut paths = archive::Paths::default();
     for r in c.data.records.iter().filter(|r| r.is_html()) {
         let Ok(url) = url::Url::parse(&r.address) else { continue };
+        let path = paths.claim(url.as_str(), archive::path_for(&url, true));
         let mut write = |under: &str, ext: &str, bytes: &[u8]| {
-            let to = folder.join(under).join(archive::path_for(&url, true));
-            // The address's own ending stays, so `/a` and `/a.html` don't share a file.
+            let to = folder.join(under).join(&path);
+            // The name's own ending stays before the file type's (`a.html.md`).
             let to = if ext == "html" { to } else { to.with_extension(format!("{}.{ext}", to.extension().and_then(|e| e.to_str()).unwrap_or("html"))) };
             n += 1;
             write_whole(&to, bytes).map_err(|e| format!("Couldn't write {}: {e}", to.display()))
@@ -626,7 +605,23 @@ fn pages(c: &Crawl<'_>, what: PageFile, folder: &Path) -> Result<usize, String> 
     Ok(n)
 }
 
-/// `what` of a page's `source`, with the file's ending; `None` when there is nothing to write.
+/// `what` of a page as served or as rendered, with a file's ending for it; `None` when there is
+/// nothing.
+pub fn page_text(what: PageFile, rendered: bool, r: &PageRecord, config: &CrawlConfig) -> Option<(&'static str, String)> {
+    let source = if rendered { r.rendered_source.as_deref() } else { r.source.as_deref() }?;
+    page_file(what, source, r, &config.content_area.cleaned(), &config.markdown)
+}
+
+/// `what` of a page as a file's content: its text as [`page_text`] has it, or its screenshot.
+pub fn page_bytes(what: PageFile, rendered: bool, r: &PageRecord, config: &CrawlConfig) -> Option<Vec<u8>> {
+    match what {
+        PageFile::Screenshot => r.js.as_ref()?.screenshot.as_ref().map(|png| png.to_vec()),
+        _ => page_text(what, rendered, r, config).map(|(_, text)| text.into_bytes()),
+    }
+}
+
+/// `what` of a page's `source`, with the file's ending; `None` when there is nothing to write. The
+/// options of the Markdown page say what to keep, whether or not it saves pages too.
 fn page_file(what: PageFile, source: &str, r: &PageRecord, area: &ContentArea, options: &MarkdownExport) -> Option<(&'static str, String)> {
     match what {
         PageFile::Source => Some(("html", source.to_string())),
@@ -646,11 +641,11 @@ fn page_file(what: PageFile, source: &str, r: &PageRecord, area: &ContentArea, o
 fn issue_files(c: &Crawl<'_>, kind: Option<IssueKind>, folder: &Path) -> Result<usize, String> {
     new_folder(folder, c.replace)?;
     let th = &c.config.thresholds;
-    let mut found = issues::list(c.counts, th);
+    let mut found = issues::list(c.counts, c.config);
     found.retain(|i| kind.is_none_or(|k| k == i.kind));
     let failed = |path: &Path, e: std::io::Error| format!("Couldn't write {}: {e}", path.display());
     let list = folder.join("issues_overview.csv");
-    export::issues_csv(&found, &list).map_err(|e| failed(&list, e))?;
+    reports::csv(&issues::table(&found), &list).map_err(|e| failed(&list, e))?;
     for i in &found {
         let path = folder.join(format!("{}_{}.csv", i.tab.id(), slug(&i.filter.label(i.tab, th))));
         export::csv(c.data, c.analysis, th, i.tab, i.filter, &path).map_err(|e| failed(&path, e))?;

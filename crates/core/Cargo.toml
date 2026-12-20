@@ -11,10 +11,12 @@ description = "CrawlCraft core: URLs, the HTML scanner, page records, tabs and f
 workspace = true
 
 [dependencies]
+similar = { workspace = true }
 url = { workspace = true }
 psl = { workspace = true }
-chrono = { version = "0.4.45", default-features = false, features = ["std"] }
+chrono = { version = "0.4.45", default-features = false, features = ["std", "now"] }
 serde_json = { workspace = true }
 serde = { workspace = true }
 regex = { workspace = true }
 html-escape = "0.3"
+stop-words = "0.10.1"

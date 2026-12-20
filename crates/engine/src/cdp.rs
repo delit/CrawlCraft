@@ -5,11 +5,12 @@
 //! Each page has a connection of its own, so the crawl's workers never share one: a command is
 //! sent, and messages are read until its answer comes; events read on the way are kept for later.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crawlcraft_core::ProxySettings;
@@ -154,7 +155,7 @@ impl Browser {
     }
 
     /// Opens a blank tab and connects to it. Every command on it may take up to `timeout`.
-    pub fn new_page(&self, timeout: Duration) -> Result<Page, String> {
+    pub fn new_page<'g>(&self, timeout: Duration) -> Result<Page<'g>, String> {
         let url = format!("http://127.0.0.1:{}/json/new?about:blank", self.port);
         let text = self.http.put(&url).send_empty().and_then(|mut r| r.body_mut().read_to_string()).map_err(|e| format!("Chrome couldn't open a tab: {e}"))?;
         let target: Value = serde_json::from_str(&text).map_err(|e| format!("Chrome couldn't open a tab: {e}"))?;
@@ -163,7 +164,7 @@ impl Browser {
     }
 
     /// Connects to the tab used last, which stays open.
-    pub fn current_page(&self, timeout: Duration) -> Result<Page, String> {
+    pub fn current_page<'g>(&self, timeout: Duration) -> Result<Page<'g>, String> {
         let url = format!("http://127.0.0.1:{}/json/list", self.port);
         let text = self.http.get(&url).call().and_then(|mut r| r.body_mut().read_to_string()).map_err(|e| format!("Chrome doesn't answer: {e}"))?;
         let targets: Vec<Value> = serde_json::from_str(&text).map_err(|e| format!("Chrome doesn't answer: {e}"))?;
@@ -177,7 +178,7 @@ impl Browser {
     }
 
     /// Connects to a tab the browser named; `close` is the address that closes it afterwards.
-    fn connect(&self, target: &Value, close: Option<String>, timeout: Duration) -> Result<Page, String> {
+    fn connect<'g>(&self, target: &Value, close: Option<String>, timeout: Duration) -> Result<Page<'g>, String> {
         let ws = target["webSocketDebuggerUrl"].as_str().unwrap_or_default().to_string();
         if !ws.starts_with(&format!("ws://127.0.0.1:{}/", self.port)) {
             return Err("Chrome couldn't open a tab: it gave no address for it.".into());
@@ -195,12 +196,16 @@ impl Browser {
                 ws,
                 next: 0,
                 events: Vec::new(),
+                received: HashMap::new(),
                 timeout,
                 close: close.map(|c| (self.http.clone(), c)),
                 blocked: Vec::new(),
+                gate: None,
+                refused: HashSet::new(),
                 credentials: Vec::new(),
                 proxy_login: None,
                 answered: HashSet::new(),
+                cancel: None,
             }),
             Err(e) => {
                 if let Some(c) = close {
@@ -222,23 +227,64 @@ impl Drop for Browser {
     }
 }
 
+/// The site's icon. The browser asks for it by itself, once for a whole site, so it's no file of the
+/// page that happened to be first.
+const FAVICON: &str = "/favicon.ico";
+
+/// How often a wait checks whether the crawl was stopped; a stop is noticed within this.
+const WAIT_SLICE: Duration = Duration::from_millis(250);
+
+/// Keeps an event the page sent. The bytes of a file's chunks are only added up, per request, since a
+/// large download sends thousands of them. Messages that aren't events are dropped.
+pub(crate) fn keep_event(events: &mut Vec<Value>, received: &mut HashMap<String, u64>, msg: Value) {
+    if msg.get("method").is_none() {
+        return;
+    }
+    if msg["method"] == "Network.dataReceived" {
+        if let Some(id) = msg["params"]["requestId"].as_str() {
+            *received.entry(id.to_string()).or_default() += msg["params"]["dataLength"].as_u64().unwrap_or(0);
+        }
+    } else {
+        events.push(msg);
+    }
+}
+
+/// Whether an address may be loaded while a page is rendered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pass {
+    Yes,
+    /// The configuration leaves it out.
+    Excluded,
+    /// robots.txt forbids it.
+    Disallowed,
+}
+
+pub type Gate<'g> = &'g dyn Fn(&str) -> Pass;
+
 /// One tab, closed when dropped.
-pub struct Page {
+pub struct Page<'g> {
     ws: WebSocket<TcpStream>,
     next: u64,
     events: Vec<Value>,
+    /// The bytes each request received, summed; their chunks aren't kept one by one.
+    received: HashMap<String, u64>,
     timeout: Duration,
     close: Option<(ureq::Agent, String)>,
     /// The resource types that aren't loaded.
     blocked: Vec<String>,
+    gate: Option<Gate<'g>>,
+    /// The addresses robots.txt didn't let it load.
+    pub refused: HashSet<String>,
     /// What sites that ask for a password get, and the requests that got it already.
     credentials: Vec<Credential>,
     /// The user name and password of the proxy.
     proxy_login: Option<(String, String)>,
     answered: HashSet<String>,
+    /// Set when the crawl is stopped; the waits end then.
+    cancel: Option<Arc<AtomicBool>>,
 }
 
-impl Page {
+impl<'g> Page<'g> {
     /// Sends `method` and waits for its answer; events that arrive meanwhile are kept.
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         self.next += 1;
@@ -256,24 +302,21 @@ impl Page {
                 }
                 return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
             }
-            if msg.get("method").is_some() {
-                self.events.push(msg);
-            }
+            keep_event(&mut self.events, &mut self.received, msg);
         }
     }
 
-    /// Waits up to `limit` for the event `method`; true when it came.
+    /// Waits up to `limit` for the event `method`; true when it came. Ends early once the crawl is stopped.
     pub fn wait_for(&mut self, method: &str, limit: Duration) -> Result<bool, String> {
         let is = |e: &Value| e["method"].as_str() == Some(method);
         if self.events.iter().any(is) {
             return Ok(true);
         }
         let deadline = Instant::now() + limit;
-        while let Some(msg) = self.read(deadline)? {
+        while !self.cancelled() && Instant::now() < deadline {
+            let Some(msg) = self.read(deadline.min(Instant::now() + WAIT_SLICE))? else { continue };
             let found = is(&msg);
-            if msg.get("method").is_some() {
-                self.events.push(msg);
-            }
+            keep_event(&mut self.events, &mut self.received, msg);
             if found {
                 return Ok(true);
             }
@@ -281,19 +324,21 @@ impl Page {
         Ok(false)
     }
 
-    /// Stops the page from loading resources of these types, and answers sites and the proxy when
-    /// they ask for a password.
-    pub fn intercept(&mut self, blocked: &[&str], credentials: &[Credential], proxy: Option<&ProxySettings>) -> Result<(), String> {
+    /// Stops the page from loading resources of these types and those `gate` refuses, and answers
+    /// sites and the proxy when they ask for a password.
+    pub fn intercept(&mut self, blocked: &[&str], gate: Option<Gate<'g>>, credentials: &[Credential], proxy: Option<&ProxySettings>) -> Result<(), String> {
         self.proxy_login = proxy.and_then(|p| p.credentials.clone());
         let asked = !credentials.is_empty() || self.proxy_login.is_some();
-        if blocked.is_empty() && !asked {
-            return Ok(());
-        }
+        self.gate = gate;
         self.blocked = blocked.iter().map(ToString::to_string).collect();
         self.credentials = credentials.to_vec();
         // Only a request that was paused says when it needs a password.
-        let patterns: Vec<Value> =
-            if asked { vec![json!({ "urlPattern": "*" })] } else { blocked.iter().map(|t| json!({ "urlPattern": "*", "resourceType": t })).collect() };
+        let patterns: Vec<Value> = if asked || gate.is_some() {
+            vec![json!({ "urlPattern": "*" })]
+        } else {
+            let kinds = blocked.iter().map(|t| json!({ "urlPattern": "*", "resourceType": t }));
+            kinds.chain([json!({ "urlPattern": format!("*{FAVICON}") })]).collect()
+        };
         self.call("Fetch.enable", json!({ "patterns": patterns, "handleAuthRequests": asked })).map(|_| ())
     }
 
@@ -302,7 +347,18 @@ impl Page {
         let p = &event["params"];
         let id = &p["requestId"];
         match event["method"].as_str()? {
-            "Fetch.requestPaused" if self.blocked.iter().any(|b| p["resourceType"] == b.as_str()) => {
+            "Fetch.requestPaused"
+                if self.blocked.iter().any(|b| p["resourceType"] == b.as_str()) || p["request"]["url"].as_str().is_some_and(|u| u.ends_with(FAVICON)) =>
+            {
+                Some(("Fetch.failRequest", json!({ "requestId": id, "errorReason": "BlockedByClient" })))
+            }
+            "Fetch.requestPaused"
+                if let Some(url) = p["request"]["url"].as_str().filter(|u| u.starts_with("http"))
+                    && let Some(refusal) = self.gate.map(|pass| pass(url)).filter(|p| *p != Pass::Yes) =>
+            {
+                if refusal == Pass::Disallowed {
+                    self.refused.insert(url.to_string());
+                }
                 Some(("Fetch.failRequest", json!({ "requestId": id, "errorReason": "BlockedByClient" })))
             }
             "Fetch.requestPaused" => Some(("Fetch.continueRequest", json!({ "requestId": id }))),
@@ -327,15 +383,26 @@ impl Page {
         }
     }
 
-    /// Waits for `time` while the page goes on; what it asks meanwhile is answered.
+    /// Waits for `time` while the page goes on; what it asks meanwhile is answered. Ends early once the crawl is stopped.
     pub fn idle(&mut self, time: Duration) {
         let deadline = Instant::now() + time;
-        while let Ok(Some(msg)) = self.read(deadline) {
-            if msg.get("method").is_some() {
-                self.events.push(msg);
+        while !self.cancelled() && Instant::now() < deadline {
+            let until = deadline.min(Instant::now() + WAIT_SLICE);
+            match self.read(until) {
+                Ok(Some(msg)) => keep_event(&mut self.events, &mut self.received, msg),
+                _ => std::thread::sleep(until.saturating_duration_since(Instant::now())),
             }
         }
-        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+    }
+
+    /// Makes the waits end early once `cancel` is set.
+    pub fn stop_on(&mut self, cancel: Arc<AtomicBool>) {
+        self.cancel = Some(cancel);
+    }
+
+    /// Whether the crawl was stopped, which ends the waits.
+    pub fn cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed))
     }
 
     /// Forgets the events of kind `method` read so far.
@@ -346,6 +413,11 @@ impl Page {
     /// The events read so far and not forgotten or taken.
     pub fn events(&self) -> &[Value] {
         &self.events
+    }
+
+    /// The bytes each request received so far, by its id.
+    pub fn received(&self) -> &HashMap<String, u64> {
+        &self.received
     }
 
     /// The events read so far, after reading what arrives within `grace`.
@@ -389,7 +461,7 @@ impl Page {
     }
 }
 
-impl Drop for Page {
+impl Drop for Page<'_> {
     fn drop(&mut self) {
         let _ = self.ws.close(None);
         if let Some((http, url)) = self.close.take() {

@@ -14,6 +14,8 @@ pub struct Fetched {
     pub status: u16,
     pub reason: String,
     pub headers: Vec<(String, String)>,
+    /// The request's headers, passwords included.
+    pub asked: Vec<(String, String)>,
     pub body: Vec<u8>,
     /// Why the body couldn't be read (too large, or the connection broke); `body` is then empty.
     pub body_error: Option<String>,
@@ -56,7 +58,7 @@ pub struct Client {
     wire: Wire,
 }
 
-pub fn agent(config: &CrawlConfig) -> Client {
+pub fn agent(config: &CrawlConfig) -> Result<Client, String> {
     let sys = &config.system;
     let family = if sys.ipv4_only { ureq::config::IpFamily::Ipv4Only } else { ureq::config::IpFamily::Any };
     let mut builder = ureq::Agent::config_builder()
@@ -66,22 +68,22 @@ pub fn agent(config: &CrawlConfig) -> Client {
         .timeout_global(Some(Duration::from_secs(config.response_timeout_secs)))
         .ip_family(family);
     if let Some(p) = &sys.proxy {
-        builder = builder.proxy(proxy(p));
+        builder = builder.proxy(Some(proxy(p)?));
     }
     builder = builder.tls_config(ureq::tls::TlsConfig::builder().root_certs(crate::certs::roots(&sys.trusted_certs)).build());
     let wire = Wire::default();
     let connector = DefaultConnector::default().chain(wire.clone());
-    Client { agent: ureq::Agent::with_parts(builder.build(), connector, DefaultResolver::default()), wire }
+    Ok(Client { agent: ureq::Agent::with_parts(builder.build(), connector, DefaultResolver::default()), wire })
 }
 
-/// The proxy for the Settings' address, or none when it doesn't make one (the Settings dialog
-/// refuses such an address, so this is only a guard).
-fn proxy(p: &crawlcraft_core::ProxySettings) -> Option<ureq::Proxy> {
+/// The proxy for the Settings' address. The Settings dialog refuses an address that doesn't make one,
+/// but a crawl must not go direct in its place, so a proxy that can't be built is an error.
+fn proxy(p: &crawlcraft_core::ProxySettings) -> Result<ureq::Proxy, String> {
     let mut b = ureq::Proxy::builder(ureq::ProxyProtocol::Http).host(p.host.trim()).port(p.port);
     if let Some((user, password)) = &p.credentials {
         b = b.username(user).password(password);
     }
-    b.build().ok()
+    b.build().map_err(|e| format!("The proxy couldn't be used ({e})"))
 }
 
 /// GETs `url`. `Err` carries the reason there was no response (shown as the Status).
@@ -132,6 +134,7 @@ fn send(client: &Client, limit: u64, go: impl FnOnce() -> Result<ureq::http::Res
         status: status.as_u16(),
         reason,
         headers,
+        asked: client.wire.asked(),
         body,
         body_error,
         too_large,
@@ -169,5 +172,18 @@ fn describe(e: ureq::Error) -> String {
         // alone ("invalid data") doesn't.
         ureq::Error::Io(io) => format!("Connection Error ({})", io.get_ref().map_or_else(|| io.kind().to_string(), ToString::to_string)),
         other => format!("Connection Error ({other})"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crawlcraft_core::ProxySettings;
+
+    #[test]
+    fn a_proxy_that_cannot_be_built_stops_the_agent_instead_of_going_direct() {
+        let mut config = CrawlConfig::default();
+        config.system.proxy = Some(ProxySettings { host: "bad host".into(), port: 3128, credentials: None });
+        assert!(agent(&config).is_err());
     }
 }

@@ -28,7 +28,7 @@ craft-font-store = { git = "https://github.com/storytold/craft-libs", rev = "d51
 # external
 eframe = { version = "0.38" }
 egui = { version = "0.38" }
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 ureq = { version = "3.5", features = ["platform-verifier"] }
 url = "2.5"
 # Where a site's own domain ends (blog.example.co.uk is example.co.uk's): Mozilla's list, built in.
@@ -57,6 +57,8 @@ rfd = "0.18"
 arboard = { version = "3.7", default-features = false }
 # The macOS hook that keeps a `--screenshot` run from taking focus; same version eframe uses.
 winit = { version = "=0.30.13", default-features = false }
+# Line differences in View Source (Apache-2.0).
+similar = { version = "3.3", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -93,10 +93,7 @@ impl Kept {
 
     fn save(&self) -> Result<(), String> {
         let path = crate::i18n::settings_file("export_presets.json").ok_or("No home folder to save the settings in.")?;
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
-        std::fs::write(&path, serde_json::to_string_pretty(self).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+        crawlcraft_engine::session::write_whole(&path, serde_json::to_string_pretty(self).map_err(|e| e.to_string())?.as_bytes())
     }
 }
 
@@ -331,7 +328,7 @@ fn tab_picks(shell: &mut Shell) -> Vec<Pick> {
 /// A tree of exports to tick, with a search over it.
 fn picker(ui: &mut Ui, picks: &[Pick], chosen: &mut Vec<String>, search: &mut String) {
     ui.horizontal(|ui| {
-        crate::widgets::search_field(ui, search, 280.0, "multi_search", &tr("Search..."), false);
+        crate::widgets::search_field(ui, search, 280.0, "multi_search", &tr("Search..."));
         ui.add_space(8.0);
         ui.label(RichText::new(tr_args("{0} chosen", &[&chosen.len().to_string()])).color(Theme::c().text_muted));
         if ui.add_enabled(!chosen.is_empty(), egui::Button::new(tr("Clear"))).clicked() {
@@ -394,7 +391,7 @@ fn presets(shell: &mut Shell, ui: &mut Ui, w: &mut MultiWindow) {
         if kept.presets.is_empty() {
             ui.label(RichText::new(tr("No presets yet.")).color(Theme::c().text_muted));
         }
-        NamedList { max: MAX_PRESETS, bad: None, name: |p: &mut Preset| &mut p.name, indent: 10.0 }.show(
+        NamedList { max: MAX_PRESETS, bad: None, name: |p: &mut Preset| &mut p.name, indent: 10.0, delete_all: false }.show(
             ui,
             &mut kept.presets,
             row,

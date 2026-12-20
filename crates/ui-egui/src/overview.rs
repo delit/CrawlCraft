@@ -5,13 +5,12 @@ use std::collections::HashSet;
 
 use egui::{Align2, Color32, Rect, Sense, Stroke, Ui, pos2, vec2};
 
-use crate::i18n::tr;
+use crate::i18n::{search_matches, tr};
 use crate::theme::Theme;
 use crate::widgets::{
     TabSpec, bold_text, header_background, header_cell, overflow_button, placeholder, row_rule, search_field, tab_strip, triangle_down, triangle_right,
 };
 use crate::{OverviewTab, Shell};
-use crawlcraft_core::extraction::Item;
 use crawlcraft_core::{FilterId, Side, TabId};
 
 pub fn show(shell: &mut Shell, ui: &mut Ui) {
@@ -38,8 +37,8 @@ pub fn show(shell: &mut Shell, ui: &mut Ui) {
     match shell.overview_tab {
         OverviewTab::Overview => overview(shell, ui),
         OverviewTab::Issues => crate::issues_pane::show(shell, ui),
-        OverviewTab::SiteStructure => depth(shell, ui),
-        OverviewTab::ResponseTimes => response_times(shell, ui),
+        OverviewTab::SiteStructure => crate::site_pane::structure(shell, ui),
+        OverviewTab::ResponseTimes => crate::site_pane::response_times(shell, ui),
         OverviewTab::Segments => crate::segments_pane::show(shell, ui),
         OverviewTab::Api => crate::api_pane::show(shell, ui),
         OverviewTab::Spelling => crate::proofing_panes::pane(shell, ui),
@@ -68,7 +67,7 @@ fn overview(shell: &mut Shell, ui: &mut Ui) {
         ui.data_mut(|d| d.insert_temp(collapsed_id, collapsed.clone()));
     }
     // A search looks in the closed groups too.
-    let needle = shell.overview_search.trim().to_lowercase();
+    let needle = shell.overview_search.trim().to_string();
     let closed = if needle.is_empty() { collapsed.clone() } else { HashSet::new() };
     let mut rows: Vec<TreeRow> = Vec::new();
     let group = |rows: &mut Vec<TreeRow>, depth: usize, label: String, key: &str| {
@@ -141,7 +140,7 @@ fn overview(shell: &mut Shell, ui: &mut Ui) {
         }
     }
     if !needle.is_empty() {
-        let lines: Vec<(usize, bool)> = rows.iter().map(|r| (r.depth, r.label.to_lowercase().contains(&needle))).collect();
+        let lines: Vec<(usize, bool)> = rows.iter().map(|r| (r.depth, search_matches(&r.label, &needle))).collect();
         let mut keep = in_tree(&lines).into_iter();
         rows.retain(|_| keep.next().unwrap_or_default());
     }
@@ -199,7 +198,7 @@ fn search_row(shell: &mut Shell, ui: &mut Ui) {
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)));
     let ui = &mut child;
     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-    search_field(ui, &mut shell.overview_search, 277.0, "overview_search", &tr("Search..."), false);
+    search_field(ui, &mut shell.overview_search, 277.0, "overview_search", &tr("Search..."));
     ui.add_space(4.0);
     // Back and forward through the selected elements: not available yet, so drawn disabled.
     for (k, label) in [(-1.0_f32, "Back"), (1.0, "Forward")] {
@@ -271,6 +270,11 @@ fn tree(shell: &mut Shell, ui: &mut Ui, rows: &[TreeRow], collapsed: &HashSet<St
     egui::ScrollArea::vertical().id_salt("overview_tree").auto_shrink([false, false]).show(&mut child, |ui| {
         for row in rows {
             let (r, resp) = ui.allocate_exact_size(vec2(body.width() - scroll_w, rh), Sense::click());
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TreeItem, true, &row.label));
+            if let Some(g) = &row.group {
+                let open = !collapsed.contains(g);
+                ui.ctx().accesskit_node_builder(resp.id, |n| n.set_expanded(open));
+            }
             // A tab's heading row isn't highlighted: its "All" row stands for it.
             let selected = row.group.is_none() && row.target.is_some() && row.target == shell.overview_selected;
             if selected && scroll_to {
@@ -323,7 +327,7 @@ fn tree(shell: &mut Shell, ui: &mut Ui, rows: &[TreeRow], collapsed: &HashSet<St
 }
 
 /// Draws the graph of the selected element; returns its title (drawn by the caller above it).
-fn chart(shell: &mut Shell, ui: &mut Ui) -> Option<String> {
+pub(crate) fn chart(shell: &mut Shell, ui: &mut Ui) -> Option<String> {
     let rect = ui.available_rect_before_wrap();
     ui.painter().rect_filled(rect, 0.0, Theme::c().chart_area);
     let Some((tab, _)) = shell.overview_selected else {
@@ -539,76 +543,11 @@ fn slice_at(d: egui::Vec2, inner: f32, outer: f32, slices: &[(usize, usize)]) ->
     })
 }
 
-fn bars_table(ui: &mut Ui, title: &str, rows: &[(String, usize)]) {
-    let rect = ui.available_rect_before_wrap();
-    ui.painter().rect_filled(rect, 0.0, Theme::c().surface);
-    let total: usize = rows.iter().map(|r| r.1).sum();
-    let max = rows.iter().map(|r| r.1).max().unwrap_or(0).max(1);
-    bold_text(ui.painter(), pos2(rect.left() + 12.0, rect.top() + 14.0), Align2::LEFT_CENTER, title, 12.5, Theme::c().text);
-    if total == 0 {
-        ui.painter().text(rect.center(), Align2::CENTER_CENTER, tr("No data for graph."), Theme::font(13.0), Theme::c().placeholder_text);
-        return;
-    }
-    let mut y = rect.top() + 34.0;
-    for (label, n) in rows {
-        ui.painter().text(pos2(rect.left() + 12.0, y), Align2::LEFT_CENTER, label, Theme::font(Theme::FONT), Theme::c().text);
-        let bar_x = rect.left() + 120.0;
-        let w = (rect.width() - 230.0).max(40.0) * *n as f32 / max as f32;
-        ui.painter().rect_filled(Rect::from_min_size(pos2(bar_x, y - 7.0), vec2(w.max(1.0), 14.0)), 1.0, Theme::accent());
-        ui.painter().text(
-            pos2(rect.right() - 12.0, y),
-            Align2::RIGHT_CENTER,
-            format!("{n}  ({:.1}%)", *n as f32 * 100.0 / total as f32),
-            Theme::font(Theme::FONT),
-            Theme::c().text_muted,
-        );
-        y += 22.0;
-    }
-}
-
-/// Internal HTML pages by crawl depth (0 to 9, then 10+).
-pub(crate) fn depth_buckets(shell: &mut Shell) -> Vec<(String, usize)> {
-    let mut buckets: Vec<(String, usize)> = (0..=9).map(|d| (format!("{} {d}", tr("Depth")), 0)).collect();
-    buckets.push((tr("Depth 10+"), 0));
-    let a = shell.analysis();
-    shell.session.with_data(|d| {
-        for r in d.records.iter().filter(|r| r.internal && r.is_html() && a.picked(r)) {
-            let i = (r.crawl_depth as usize).min(10);
-            buckets[i].1 += 1;
-        }
-    });
-    buckets
-}
-
-/// Internal HTML pages by response time, in one-second steps.
-pub(crate) fn response_buckets(shell: &mut Shell) -> Vec<(String, usize)> {
-    let edges = [(0, 1000, "0 - 1s"), (1000, 2000, "1 - 2s"), (2000, 3000, "2 - 3s"), (3000, 4000, "3 - 4s"), (4000, 5000, "4 - 5s"), (5000, u64::MAX, "5s +")];
-    let mut buckets: Vec<(String, usize)> = edges.iter().map(|e| (e.2.to_string(), 0)).collect();
-    let a = shell.analysis();
-    shell.session.with_data(|d| {
-        for r in d.records.iter().filter(|r| r.internal && r.is_html() && r.status_code > 0 && r.has(Item::ResponseTime) && a.picked(r)) {
-            if let Some(i) = edges.iter().position(|e| r.response_time_ms >= e.0 && r.response_time_ms < e.1) {
-                buckets[i].1 += 1;
-            }
-        }
-    });
-    buckets
-}
-
-fn depth(shell: &mut Shell, ui: &mut Ui) {
-    let buckets = depth_buckets(shell);
-    bars_table(ui, &tr("Crawl Depth"), &buckets);
-}
-
-fn response_times(shell: &mut Shell, ui: &mut Ui) {
-    let buckets = response_buckets(shell);
-    bars_table(ui, &tr("Response Times (Internal HTML)"), &buckets);
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{in_tree, slice_at};
+    use super::{TreeRow, in_tree, slice_at};
     use egui::vec2;
+    use std::collections::HashSet;
 
     #[test]
     fn a_search_shows_matches_in_their_groups_and_all_of_a_matching_group() {
@@ -627,5 +566,25 @@ mod tests {
         assert_eq!(at(0.0, -75.0), Some(7), "twelve o'clock");
         assert_eq!(at(10.0, 10.0), None, "inside the hole");
         assert_eq!(at(120.0, 0.0), None, "outside the ring");
+    }
+
+    #[test]
+    fn tree_rows_are_named_and_a_group_says_whether_it_is_open() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let rows = [
+            TreeRow { depth: 0, label: "Crawl Data".into(), urls: None, percent: None, group: Some("data".into()), target: None },
+            TreeRow { depth: 1, label: "Titles".into(), urls: Some(3), percent: None, group: None, target: None },
+        ];
+        let collapsed = HashSet::from(["data".to_string()]);
+        let mut shell = crate::Shell::default();
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 300.0))), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| super::tree(&mut shell, ui, &rows, &collapsed, &mut None, false));
+        out.textures_delta.clear();
+        let tree = out.platform_output.accesskit_update.expect("an accessibility tree");
+        let group = tree.nodes.iter().map(|(_, n)| n).find(|n| n.label() == Some("Crawl Data")).expect("the group is named");
+        assert_eq!(group.role(), egui::accesskit::Role::TreeItem);
+        assert_eq!(group.is_expanded(), Some(false), "a collapsed group says so");
+        assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some("Titles")), "a leaf row is named too");
     }
 }

@@ -1,18 +1,22 @@
 //! The main area: the tab strip, the filter bar and the table of URLs.
 
+use std::collections::HashSet;
+use std::sync::Arc;
+
 use egui::{Align2, Rect, Sense, Stroke, Ui, pos2, vec2};
 
 use crate::Shell;
+use crate::column_chooser::{self, View};
 use crate::i18n::{tr, tr_args};
 use crate::theme::Theme;
-use crate::url_tree;
 use crate::widgets::{
-    DataTable, Glyph, RowSelection, TabSpec, TableEvents, TreeCell, check_menu, glyph, light_button, overflow_button, placeholder, search_field, separator,
-    tab_strip, triangle_down,
+    DataTable, Glyph, RowSelection, TabSpec, TableEvents, TreeCell, check_menu, glyph, light_button, overflow_button, placeholder, separator, tab_strip,
+    triangle_down,
 };
 use crawlcraft_core::segments::Pick;
+use crawlcraft_core::url_tree;
 use crawlcraft_core::{FilterId, Side, TabId};
-use crawlcraft_engine::{Command, LinkTable};
+use crawlcraft_engine::{Command, LinkTable, Session};
 
 pub fn show(shell: &mut Shell, ui: &mut Ui) {
     ui.painter().rect_filled(ui.max_rect(), 0.0, Theme::c().background);
@@ -151,7 +155,7 @@ fn filter_bar(shell: &mut Shell, ui: &mut Ui) {
     }
     ui.add_space(11.0);
     let w = ui.available_width();
-    search_field(ui, &mut shell.search, w, "main_search", &tr("Search..."), true);
+    crate::table_search::field(shell, ui, w);
 }
 
 /// The Response Codes scope list: internal and external URLs, internal only or external only. A
@@ -212,39 +216,106 @@ fn segment_list(shell: &mut Shell, ui: &mut Ui, a: &crawlcraft_core::Analysis) {
     });
 }
 
+/// The columns the tree view puts before the tab's own, and how wide they usually are.
+const TREE_COLUMNS: [(&str, f32); 2] = [("Path", 300.0), ("URLs", 60.0)];
+
+/// The main table's lines as drawn: each row's record, what identifies it in the selection, and the
+/// tree's lines. They are kept until the visible rows, the view or the closed folders change.
+#[derive(Default)]
+pub(crate) struct Lines {
+    /// The visible rows they were made from (a new `Arc` whenever the data, tab, filter, search or
+    /// sort change), the tree view flag and the closed folders.
+    key: Option<(Arc<Vec<usize>>, bool, HashSet<String>)>,
+    tree: Option<Arc<Vec<url_tree::Line>>>,
+    /// The record of each row; none for a folder that wasn't crawled itself.
+    records: Arc<Vec<Option<usize>>>,
+    /// What identifies each row in the selection: its URL, or a folder's prefix.
+    keys: Arc<Vec<Option<String>>>,
+    /// The focus URL last looked for, and its row.
+    selected: Option<(Option<String>, Option<usize>)>,
+}
+
+impl Lines {
+    fn refresh(&mut self, session: &Session, rows: &Arc<Vec<usize>>, tree_view: bool, collapsed: &HashSet<String>) {
+        if self.key.as_ref().is_some_and(|(r, view, c)| Arc::ptr_eq(r, rows) && *view == tree_view && c == collapsed) {
+            return;
+        }
+        let tree = tree_view.then(|| {
+            session.with_data(|d| {
+                url_tree::Tree::new(rows.iter().filter_map(|&i| d.records.get(i).map(|r| (i, r.address.as_str()))), |(), _| {})
+                    .lines(&|key, _| !collapsed.contains(key), &|_, _| std::cmp::Ordering::Equal)
+            })
+        });
+        let records: Vec<Option<usize>> = match &tree {
+            Some(t) => t.iter().map(|l| l.record).collect(),
+            None => rows.iter().map(|&i| Some(i)).collect(),
+        };
+        let keys: Vec<Option<String>> = session.with_data(|d| {
+            records
+                .iter()
+                .enumerate()
+                .map(|(row, record)| match record {
+                    Some(i) => d.records.get(*i).map(|r| r.address.clone()),
+                    None => tree.as_ref().and_then(|t| t.get(row)).map(|l| l.key.clone()),
+                })
+                .collect()
+        });
+        self.key = Some((rows.clone(), tree_view, collapsed.clone()));
+        self.tree = tree.map(Arc::new);
+        self.records = Arc::new(records);
+        self.keys = Arc::new(keys);
+        self.selected = None;
+    }
+
+    /// The row of the focus URL, looked for again only when the URL or the lines change.
+    fn selected_row(&mut self, url: Option<&str>) -> Option<usize> {
+        if let Some((u, row)) = &self.selected
+            && u.as_deref() == url
+        {
+            return *row;
+        }
+        let row = url.and_then(|u| self.keys.iter().position(|k| k.as_deref() == Some(u)));
+        self.selected = Some((url.map(str::to_string), row));
+        row
+    }
+}
+
 fn table(shell: &mut Shell, ui: &mut Ui) {
     let tab = shell.tab;
     let a = shell.analysis();
-    let cols = tab.columns_in(&a);
+    let view = View { tab, filter: shell.filter(), tree: shell.tree_view };
+    let places = view.places(&a);
+    let shown = shell.columns.shown(&view.name(), &places);
+    let cols: Vec<crawlcraft_core::Column> = shown.iter().map(|s| places[s.place].column).collect();
     let headers: Vec<String> = cols.iter().map(|c| tr(&c.header_in(&a))).collect();
     let numeric: Vec<bool> = cols.iter().map(|c| c.numeric()).collect();
-    let widths: Vec<f32> = cols.iter().map(|c| c.width()).collect();
+    let widths: Vec<f32> = shown.iter().map(|s| s.width).collect();
+    if !shell.tree_view {
+        let usual = tab.usual_sort(shell.filter()).and_then(|(column, up)| Some((cols.iter().position(|c| *c == column)?, up)));
+        let state = shell.tables.entry(tab).or_default();
+        state.follow(&headers, &widths);
+        state.open_sorted(usual);
+    }
     let rows = shell.visible_rows();
     // The tree view: a Path column (the tree) and a URLs column before the tab's own; each line
-    // is a record, or a folder that wasn't crawled itself.
-    let tree = shell.tree_view.then(|| {
-        shell.session.with_data(|d| url_tree::lines(rows.iter().filter_map(|&i| d.records.get(i).map(|r| (i, r.address.as_str()))), &shell.tree_collapsed))
-    });
-    let lead_cols = if tree.is_some() { 2 } else { 0 };
+    // is a record, or a folder that wasn't crawled itself. The lines are kept until the rows or
+    // the closed folders change.
+    let mut lines = std::mem::take(&mut shell.lines);
+    lines.refresh(&shell.session, &rows, shell.tree_view, &shell.tree_collapsed);
+    let selected_row = lines.selected_row(shell.selected_url.as_deref());
+    let (tree, records, keys) = (lines.tree.clone(), lines.records.clone(), lines.keys.clone());
+    shell.lines = lines;
+    let lead_cols = if tree.is_some() { TREE_COLUMNS.len() } else { 0 };
     let (headers, numeric, widths) = if tree.is_some() {
         (
-            [tr("Path"), tr("URLs")].into_iter().chain(headers).collect::<Vec<_>>(),
+            TREE_COLUMNS.iter().map(|(id, _)| tr(id)).chain(headers).collect::<Vec<_>>(),
             [false, true].into_iter().chain(numeric).collect::<Vec<_>>(),
-            [300.0, 60.0].into_iter().chain(widths).collect::<Vec<_>>(),
+            TREE_COLUMNS.iter().map(|(id, usual)| shell.columns.width(&view.name(), id).unwrap_or(*usual)).chain(widths).collect::<Vec<_>>(),
         )
     } else {
         (headers, numeric, widths)
     };
-    let records: Vec<Option<usize>> = tree.as_ref().map_or_else(|| rows.iter().map(|&i| Some(i)).collect(), |t| t.iter().map(|l| l.record).collect());
-    // What identifies a row in the selection: its URL, or a folder's prefix.
-    let key = |d: &crawlcraft_engine::CrawlData, row: usize| -> Option<String> {
-        match records.get(row).copied().flatten() {
-            Some(i) => d.records.get(i).map(|r| r.address.clone()),
-            None => tree.as_ref().and_then(|t| t.get(row)).map(|l| l.key.clone()),
-        }
-    };
-    let selected = shell.selected_url.clone();
-    let selected_row = selected.as_ref().and_then(|u| shell.session.with_data(|d| (0..records.len()).find(|&r| key(d, r).as_ref() == Some(u))));
+    // What identifies a row in the selection: its URL, or a folder's prefix (`keys`).
     let status_h = Theme::TABLE_STATUS_HEIGHT;
     let empty = match a.waits_for(tab, shell.filter()) {
         Some(step) if !shell.session.analysed() => tr_args("This filter needs {0} from Crawl Analysis, which hasn't run yet.", &[&tr(step.title())]),
@@ -261,7 +332,8 @@ fn table(shell: &mut Shell, ui: &mut Ui) {
     let table_rect = frame.shrink(1.0);
     let tables = if tree.is_some() { &mut shell.tree_tables } else { &mut shell.tables };
     let mut state = tables.remove(&tab).unwrap_or_default();
-    state.ensure(&widths);
+    state.follow(&headers, &widths);
+    state.widths.copy_from_slice(&widths);
     let value = |d: &crawlcraft_engine::CrawlData, row: usize, col: usize| -> String {
         if let Some(line) = tree.as_ref().and_then(|t| t.get(row)) {
             match col {
@@ -280,14 +352,17 @@ fn table(shell: &mut Shell, ui: &mut Ui) {
             .unwrap_or_default()
     };
     let tree_cell = |row: usize| {
-        tree.as_ref().and_then(|t| t.get(row)).map(|l| TreeCell { depth: l.depth, folder: l.folder, branch: l.branch, open: l.open }).unwrap_or_default()
+        tree.as_ref()
+            .and_then(|t| t.get(row))
+            .map(|l| TreeCell { depth: l.depth, folder: l.folder, branch: l.branch, open: l.open, bare: false })
+            .unwrap_or_default()
     };
     let ev = {
         let session = &shell.session;
         let selection = &shell.selection;
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(table_rect));
         session.with_data(|d| {
-            let marked = |row: usize| key(d, row).is_some_and(|k| selection.contains(&k));
+            let marked = |row: usize| keys.get(row).and_then(Option::as_ref).is_some_and(|k| selection.contains(k));
             DataTable {
                 id: if tree.is_some() { "tree" } else { tab.id() },
                 name: &name,
@@ -306,6 +381,22 @@ fn table(shell: &mut Shell, ui: &mut Ui) {
         })
     };
     let menu_cell = state.menu_cell;
+    let ids = TREE_COLUMNS.iter().map(|c| c.0).take(lead_cols).chain(shown.iter().map(|s| places[s.place].id.as_str()));
+    for (id, (now, before)) in ids.zip(state.widths.iter().zip(&widths)) {
+        if now != before {
+            shell.columns.set_width(&view.name(), &places, id, *now);
+        }
+    }
+    if let Some((from, to)) = ev.moved_column.filter(|(from, _)| *from >= lead_cols) {
+        let mut order: Vec<String> = shown.iter().map(|s| places[s.place].id.clone()).collect();
+        let (from, to) = (from - lead_cols, to.max(lead_cols) - lead_cols);
+        let moved = order.remove(from);
+        order.insert(if to > from { to - 1 } else { to }, moved);
+        shell.columns.set_order(&view.name(), &places, &order);
+    }
+    if let Some(button) = &ev.chooser {
+        column_chooser::menu(shell, button, view, &places);
+    }
     if tree.is_some() {
         // A tree is in name order; a column sort doesn't apply to it.
         state.sort = None;
@@ -319,7 +410,6 @@ fn table(shell: &mut Shell, ui: &mut Ui) {
     {
         shell.tree_collapsed.insert(line.key.clone());
     }
-    let keys: Vec<Option<String>> = shell.session.with_data(|d| (0..records.len()).map(|r| key(d, r)).collect());
     pick_rows(shell, &ev, &keys, selected_row);
     if let Some(row) = ev.double_clicked_row
         && let Some(col) = ev.clicked_col
@@ -341,7 +431,8 @@ fn table(shell: &mut Shell, ui: &mut Ui) {
         Align2::RIGHT_CENTER,
         {
             // The share of the tab's URLs the filter shows, as the original adds it.
-            let all = shell.counts().get(shell.tab, crawlcraft_core::FilterId::All);
+            // During a crawl the rows can be a moment ahead of the counts.
+            let all = shell.counts().get(shell.tab, crawlcraft_core::FilterId::All).max(rows.len());
             let pct = if all == 0 { 0.0 } else { rows.len() as f64 * 100.0 / all as f64 };
             format!("{} {}  {} {} ({}%)", tr("Selected Cells:"), sel, tr("Filter Total:"), rows.len(), crate::i18n::decimal(pct, 2))
         },
@@ -408,7 +499,7 @@ fn row_menu(shell: &mut Shell, ui: &mut Ui, cell: &str) {
     ui.menu_button(tr("Export"), |ui| {
         if ui.button(tr("URL Details")).clicked() {
             let path = shell.export_path(&format!("{}_selected", shell.tab.id()), "csv");
-            shell.run(Command::ExportRows { tab: shell.tab, urls: urls.clone(), path });
+            shell.run(Command::ExportRows { tab: shell.tab, filter: shell.filter(), urls: urls.clone(), path });
         }
         for (table, label) in LINK_TABLES {
             if ui.button(tr(label)).clicked() {
@@ -472,4 +563,28 @@ fn open_each(ui: &Ui, urls: &[String], to: impl Fn(&str) -> String) {
 /// Percent-encodes text for a query string.
 pub fn encode(text: &str) -> String {
     url::form_urlencoded::byte_serialize(text.as_bytes()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_lines_are_kept_until_the_rows_or_the_closed_folders_change() {
+        let shell = Shell::default();
+        let rows = Arc::new(Vec::new());
+        let none = HashSet::new();
+        let mut lines = Lines::default();
+        lines.refresh(&shell.session, &rows, true, &none);
+        let first = lines.keys.clone();
+        lines.refresh(&shell.session, &rows, true, &none);
+        assert!(Arc::ptr_eq(&first, &lines.keys), "the same rows and folders aren't worked out again");
+        let closed = HashSet::from(["https://a.test/".to_string()]);
+        lines.refresh(&shell.session, &rows, true, &closed);
+        assert!(!Arc::ptr_eq(&first, &lines.keys), "a closed folder changes the lines");
+        let second = lines.keys.clone();
+        let again = Arc::new(Vec::new());
+        lines.refresh(&shell.session, &again, true, &closed);
+        assert!(!Arc::ptr_eq(&second, &lines.keys), "new rows are worked out again");
+    }
 }

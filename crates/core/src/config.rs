@@ -566,7 +566,7 @@ pub fn custom_robots_problem(list: &[CustomRobots]) -> Option<(usize, &'static s
 }
 
 /// Settings for one crawl.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CrawlConfig {
     /// Concurrent requests.
@@ -746,6 +746,8 @@ pub struct CrawlConfig {
     /// Phrases in a title, a heading or a short page's text that mark a 200 page as a soft 404.
     pub soft_404_phrases: Vec<String>,
     pub thresholds: Thresholds,
+    /// The issues a person disabled, or gave another type or priority.
+    pub issue_changes: crate::issue::IssueChanges,
     /// Anchor text the Links tab counts as non-descriptive (one phrase an entry).
     pub non_descriptive_anchors: Vec<String>,
     /// Named groups of URLs (see [`crate::segments`]).
@@ -816,11 +818,13 @@ pub struct MarkdownExport {
     pub links: bool,
     pub images: bool,
     pub tables: bool,
+    /// Elements with the `hidden` attribute, such as closed tabs.
+    pub hidden: bool,
 }
 
 impl Default for MarkdownExport {
     fn default() -> Self {
-        MarkdownExport { save: false, folder: String::new(), links: true, images: true, tables: true }
+        MarkdownExport { save: false, folder: String::new(), links: true, images: true, tables: true, hidden: false }
     }
 }
 
@@ -867,18 +871,35 @@ impl ElementList {
 pub struct ContentArea {
     pub include: ElementList,
     pub exclude: ElementList,
+    /// Images' alt text counts too.
+    pub alt_text: bool,
+    /// Elements with the `hidden` attribute count like any other.
+    pub hidden: bool,
 }
 
 impl Default for ContentArea {
     fn default() -> Self {
         let exclude = ElementList { elements: vec!["nav".into(), "footer".into()], ..ElementList::default() };
-        ContentArea { include: ElementList::default(), exclude }
+        ContentArea { include: ElementList::default(), exclude, alt_text: false, hidden: true }
     }
 }
 
 impl ContentArea {
     pub fn cleaned(&self) -> ContentArea {
-        ContentArea { include: self.include.cleaned(), exclude: self.exclude.cleaned() }
+        ContentArea { include: self.include.cleaned(), exclude: self.exclude.cleaned(), ..*self }
+    }
+
+    /// Whether an element and what is in it is no content. `hidden`: it has that attribute.
+    pub fn leaves_out(&self, tag: &str, class: Option<&str>, id: Option<&str>, hidden: bool) -> bool {
+        (hidden && !self.hidden) || self.exclude.picks(tag, class, id)
+    }
+
+    /// Whether what is in an element counts as content.
+    pub fn holds(&self, dom: &crate::dom::Dom, element: usize) -> bool {
+        let around = || std::iter::once(element).chain(dom.ancestors(element)).filter(|&n| dom.is_element(n));
+        let of = |n: usize| (dom.nodes[n].tag.as_str(), dom.attr(n, "class"), dom.attr(n, "id"));
+        let inside = self.include.is_empty() || around().any(|n| matches!(of(n), (tag, class, id) if self.include.picks(tag, class, id)));
+        inside && !around().any(|n| matches!(of(n), (tag, class, id) if self.leaves_out(tag, class, id, dom.attr(n, "hidden").is_some())))
     }
 }
 
@@ -917,11 +938,11 @@ pub fn default_soft_404_phrases() -> Vec<String> {
 /// The page areas links are put in until the person changes them, most specific first.
 pub fn default_link_positions() -> Vec<(String, String)> {
     [
-        ("Head", r"(/html(\[.*\])?)?/head[/\[].*"),
-        ("Navigation", r".*/nav[/\[].*"),
-        ("Footer", r".*/footer[/\[].*"),
-        ("Sidebar", r".*(/aside[/\[]|sidebar).*"),
-        ("Header", r".*/header[/\[].*"),
+        ("Head", r"^(/html(\[.*\])?)?/head[/\[]"),
+        ("Navigation", r"/nav[/\[]"),
+        ("Footer", r"/footer[/\[]"),
+        ("Sidebar", r"/aside[/\[]|sidebar"),
+        ("Header", r"/header[/\[]"),
         ("Content", ".*"),
     ]
     .map(|(n, p)| (n.to_string(), p.to_string()))
@@ -1036,6 +1057,7 @@ impl Default for CrawlConfig {
             max_body_bytes: 50_000_000,
             soft_404_phrases: default_soft_404_phrases(),
             thresholds: Thresholds::default(),
+            issue_changes: Default::default(),
             non_descriptive_anchors: crate::crosspage::default_non_descriptive_anchors(),
             segments: Vec::new(),
             custom_searches: Vec::new(),

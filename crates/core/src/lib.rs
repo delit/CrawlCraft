@@ -2,6 +2,7 @@
 //!
 //! - [`urls`]: normalising, resolving and scoping URLs.
 //! - [`a11y`]: accessibility rules read from the HTML.
+//! - [`columns`]: the main tables' columns, by tab and filter.
 //! - [`custom`]: user-set custom searches and extractors.
 //! - [`dom`]: a forgiving HTML tree with CSS selector and XPath subsets.
 //! - [`extraction`]: what is read from each URL, and what a record does without.
@@ -16,12 +17,14 @@
 //! - [`sitemap`], [`structured`], [`codes`]: XML sitemaps, structured data and hreflang codes.
 //! - [`crosspage`]: checks that compare pages with each other (pagination, hreflang, links, sitemaps).
 //! - [`spelling`]: the text Spelling & Grammar checks and what it found.
-//! - [`tabs`]: the tabs, their filters and columns, and which records each filter keeps.
+//! - [`tabs`]: the tabs, their filters, and which records each filter keeps.
 
 pub mod a11y;
 pub mod ai;
 pub mod archive;
 pub mod codes;
+pub mod columns;
+pub mod compare;
 pub mod config;
 pub mod cookies;
 pub mod crawl_analysis;
@@ -31,25 +34,32 @@ pub mod dom;
 pub mod extraction;
 pub mod flatten;
 pub mod html;
+pub mod issue;
 pub mod link_score;
 pub mod markdown;
+pub mod ngrams;
 pub mod page;
 pub mod pagespeed;
 pub mod pixels;
 pub mod query;
+pub mod query_text;
 pub mod rich;
 pub mod rules;
 pub mod schema_org;
 pub mod segments;
+pub mod serp;
 pub mod sitemap;
 pub mod sitemap_export;
 pub mod snippets;
 pub mod spelling;
 pub mod structured;
 pub mod tabs;
+pub mod url_tree;
 pub mod urls;
 
 pub use config::{ApiAccess, CookieStorage, CrawlConfig, Limit, ProxySettings, RenderConfig, RenderWait, Rendering, Scope, Secret, SystemSettings, Thresholds};
 pub use crosspage::{PageFlags, SitemapInfo};
-pub use page::{ConsoleEntry, ContentKind, Hreflang, Indexability, JsAudit, LinkKind, LinkOrigin, LinkRecord, PageAudit, PageRecord, PathType, StructuredData};
+pub use page::{
+    ConsoleEntry, ContentKind, Hreflang, Indexability, JsAudit, LinkKind, LinkOrigin, LinkRecord, PageAudit, PageRecord, PathType, Resource, StructuredData,
+};
 pub use tabs::{Analysis, AnalysisOptions, Column, Duplicate, FilterId, Resp, Side, TabId};

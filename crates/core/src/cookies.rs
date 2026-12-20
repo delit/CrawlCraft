@@ -7,7 +7,7 @@ pub struct Cookie {
     pub value: String,
     pub domain: String,
     pub path: String,
-    /// `Expires`, or `Max-Age` as "N s" when there is no `Expires`; empty for a session cookie.
+    /// `Max-Age` as "N s", or else `Expires`; empty for a session cookie.
     pub expiry: String,
     pub secure: bool,
     pub http_only: bool,
@@ -25,8 +25,8 @@ pub fn parse(header: &str) -> Cookie {
         match k.trim().to_ascii_lowercase().as_str() {
             "domain" => c.domain = v,
             "path" => c.path = v,
-            "expires" => c.expiry = v,
-            "max-age" if c.expiry.is_empty() => c.expiry = format!("{v} s"),
+            "expires" if !c.expiry.ends_with(" s") => c.expiry = v,
+            "max-age" if v.parse::<i64>().is_ok() => c.expiry = format!("{v} s"),
             "secure" => c.secure = true,
             "httponly" => c.http_only = true,
             "samesite" => c.same_site = v,
@@ -34,6 +34,33 @@ pub fn parse(header: &str) -> Cookie {
         }
     }
     c
+}
+
+impl Cookie {
+    /// How long the cookie is kept from `now` on, in the largest unit that fits; its expiry as
+    /// written when that isn't known.
+    pub fn lasts(&self, now: Option<chrono::DateTime<chrono::Utc>>) -> String {
+        if self.expiry.is_empty() {
+            return "End of Session".into();
+        }
+        match seconds_left(&self.expiry, now) {
+            None => self.expiry.clone(),
+            Some(..=0) => "Immediately".into(),
+            Some(s) => {
+                let (size, one, more) = UNITS.into_iter().find(|u| s >= u.0).unwrap_or(UNITS[3]);
+                let n = s / size;
+                format!("{n} {}", if n == 1 { one } else { more })
+            }
+        }
+    }
+}
+
+/// The units of [`Cookie::lasts`], in seconds.
+const UNITS: [(i64, &str, &str); 4] = [(86_400, "Day", "Days"), (3600, "Hour", "Hours"), (60, "Minute", "Minutes"), (1, "Second", "Seconds")];
+
+/// When a response was sent, by its `Date` header.
+pub fn sent_at(headers: &[(String, String)]) -> Option<chrono::DateTime<chrono::Utc>> {
+    headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("date")).and_then(|(_, v)| date(v))
 }
 
 /// Every cookie the response headers set, in header order.
@@ -76,6 +103,14 @@ impl Kept {
 const MAX_OF_DOMAIN: usize = 180;
 const MAX_COOKIES: usize = 3000;
 
+/// Whether the rules of a `__Secure-` or `__Host-` name let the cookie be kept, as in browsers: both
+/// ask for `Secure` over https, `__Host-` also for no domain and the path `/`.
+fn prefix_allows(c: &Cookie, https: bool) -> bool {
+    let has = |prefix: &str| c.name.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix));
+    let secure = https && c.secure;
+    (!has("__Secure-") || secure) && (!has("__Host-") || (secure && c.domain.is_empty() && c.path == "/"))
+}
+
 /// The longest name and value kept, in bytes.
 const MAX_BYTES: usize = 4096;
 
@@ -104,7 +139,10 @@ impl Jar {
     pub fn store(&mut self, url: &url::Url, headers: &[(String, String)], now: chrono::DateTime<chrono::Utc>) {
         let Some(host) = url.host_str().map(str::to_ascii_lowercase) else { return };
         let https = url.scheme() == "https";
-        for c in from_headers(headers).into_iter().filter(|c| !c.name.is_empty() && c.name.len() + c.value.len() <= MAX_BYTES && (https || !c.secure)) {
+        for c in from_headers(headers)
+            .into_iter()
+            .filter(|c| !c.name.is_empty() && c.name.len() + c.value.len() <= MAX_BYTES && (https || !c.secure) && prefix_allows(c, https))
+        {
             let attr = c.domain.trim_start_matches('.').to_ascii_lowercase();
             // A host that is a public suffix itself can set a cookie for itself alone.
             let host_only = attr.is_empty() || (attr == host && is_public_suffix(&attr));
@@ -113,7 +151,7 @@ impl Jar {
                 continue;
             }
             let path = if c.path.starts_with('/') { c.path.clone() } else { default_path(url.path()) };
-            let over = expired(&c.expiry, now);
+            let over = seconds_left(&c.expiry, Some(now)).is_some_and(|s| s <= 0);
             let c = Kept { name: c.name, value: c.value, domain, host_only, path, secure: c.secure, http_only: c.http_only, same_site: c.same_site };
             if !https && self.kept.iter().any(|k| k.secure && k.same_place(&c)) {
                 continue;
@@ -187,15 +225,21 @@ fn default_path(path: &str) -> String {
     }
 }
 
-/// Whether a cookie's expiry (`Expires`, or `Max-Age` as "N s") is already past.
-fn expired(expiry: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+/// The seconds from `now` to a cookie's expiry (`Expires`, or `Max-Age` as "N s").
+fn seconds_left(expiry: &str, now: Option<chrono::DateTime<chrono::Utc>>) -> Option<i64> {
     if let Some(secs) = expiry.strip_suffix(" s") {
-        return secs.trim().parse::<i64>().is_ok_and(|n| n <= 0);
+        return secs.trim().parse().ok();
     }
-    let text = expiry.trim().replace(" GMT", " +0000").replace('-', " ");
+    Some((date(expiry)? - now?).num_seconds())
+}
+
+/// A date as a header writes it.
+fn date(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let text = text.trim().replace(" GMT", " +0000").replace('-', " ");
     chrono::DateTime::parse_from_rfc2822(&text)
         .or_else(|_| chrono::DateTime::parse_from_str(&text, "%a, %d %b %Y %H:%M:%S %z"))
-        .is_ok_and(|t| t.with_timezone(&chrono::Utc) <= now)
+        .ok()
+        .map(|t| t.with_timezone(&chrono::Utc))
 }
 
 #[cfg(test)]
@@ -226,6 +270,19 @@ mod tests {
     }
 
     #[test]
+    fn a_prefixed_cookie_is_kept_only_when_it_follows_its_prefix() {
+        let now = chrono::DateTime::UNIX_EPOCH;
+        let page = url::Url::parse("https://shop.a.test/").expect("url");
+        let kept = |v: &str| {
+            let mut jar = Jar::default();
+            jar.store(&page, &[("Set-Cookie".to_string(), v.to_string())], now);
+            jar.header(&page).is_some()
+        };
+        assert!(kept("__Secure-a=1; Secure") && !kept("__Secure-a=1"));
+        assert!(kept("__Host-a=1; Secure; Path=/") && !kept("__Host-a=1; Secure; Path=/; Domain=a.test") && !kept("__Host-a=1; Secure"));
+    }
+
+    #[test]
     fn a_jar_refuses_what_a_page_could_abuse() {
         let now = chrono::DateTime::UNIX_EPOCH;
         let at = |u: &str| url::Url::parse(u).expect("url");
@@ -250,11 +307,25 @@ mod tests {
     }
 
     #[test]
-    fn attributes_are_read_whatever_their_case_and_expires_wins_over_max_age() {
+    fn attributes_are_read_whatever_their_case_and_max_age_wins_over_expires() {
         let c = parse("id=a1; max-age=60; Expires=Wed, 01 Jan 2031 00:00:00 GMT; secure; HTTPONLY; SameSite=Lax; Path=/");
         assert_eq!((c.name.as_str(), c.value.as_str()), ("id", "a1"));
         assert!(c.secure && c.http_only);
-        assert!(c.expiry.contains("2031"), "Expires replaces an earlier Max-Age");
+        assert_eq!(c.expiry, "60 s", "RFC 6265, 5.3: Max-Age goes before Expires");
+        assert_eq!(parse("a=1; Expires=Wed, 01 Jan 2031 00:00:00 GMT; Max-Age=60").expiry, "60 s", "in either order");
         assert_eq!(c.same_site, "Lax");
+    }
+
+    #[test]
+    fn a_cookies_life_is_told_in_the_largest_unit_that_fits() {
+        let now = sent_at(&[("date".into(), "Wed, 01 Jan 2031 00:00:00 GMT".into())]);
+        let life = |attributes: &str| parse(&format!("a=1{attributes}")).lasts(now);
+        assert_eq!(life(""), "End of Session");
+        assert_eq!(life("; Max-Age=0"), "Immediately");
+        assert_eq!((life("; Max-Age=1"), life("; Max-Age=119"), life("; Max-Age=7200")), ("1 Second".into(), "1 Minute".into(), "2 Hours".into()));
+        assert_eq!(life("; Expires=Fri, 31 Jan 2031 00:00:00 GMT"), "30 Days");
+        assert_eq!(life("; Expires=Tue, 31 Dec 2030 23:00:00 GMT"), "Immediately");
+        let unknown = parse("a=1; Expires=Fri, 31 Jan 2031 00:00:00 GMT").lasts(None);
+        assert_eq!(unknown, "Fri, 31 Jan 2031 00:00:00 GMT", "as written when the answer has no date");
     }
 }

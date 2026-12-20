@@ -11,6 +11,7 @@ use crate::Shell;
 use crate::i18n::{decimal, settings_file, tr};
 use crate::theme::Theme;
 use crawlcraft_core::TabId;
+use crawlcraft_engine::site_structure::Sheet;
 use crawlcraft_engine::{Command, LinkTable, issues};
 
 /// What was done on one day, or over a period.
@@ -126,10 +127,7 @@ impl Usage {
     fn save(&mut self) {
         let text = serde_json::to_string(self.days());
         if let (Ok(text), Some(path)) = (text, settings_file("usage.json")) {
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let _ = std::fs::write(path, text);
+            let _ = crawlcraft_engine::session::write_whole(&path, text.as_bytes());
         }
     }
 }
@@ -162,6 +160,9 @@ impl Event {
             Command::ExportIssues(_) => "Issues Overview",
             Command::ExportOverview(_) => "Crawl Overview",
             Command::ExportSegments(..) => "Segments",
+            Command::ExportStructure(Sheet::Tree(_), _) => "Site Structure",
+            Command::ExportStructure(Sheet::CrawlDepth, _) => "Crawl Depth",
+            Command::ExportStructure(Sheet::ResponseTimes, _) => "Response Times",
             _ => return None,
         };
         Some(Event::Export(name.to_string()))
@@ -188,8 +189,8 @@ pub fn crawl_ended(shell: &mut Shell) {
     let p = shell.session.progress();
     let (urls, seconds) = (p.completed as u64, p.elapsed_secs);
     let (before, spent) = std::mem::replace(&mut shell.usage.counted, (urls, seconds));
-    let th = shell.session.config().thresholds;
-    let found: Vec<String> = if before == 0 { issues::list(&shell.counts(), &th).into_iter().map(|i| i.name).collect() } else { Vec::new() };
+    let config = shell.session.config();
+    let found: Vec<String> = if before == 0 { issues::list(&shell.counts(), &config).into_iter().map(|i| i.name).collect() } else { Vec::new() };
     shell.usage.count(|c| {
         c.urls += urls.saturating_sub(before);
         c.seconds += seconds.saturating_sub(spent);

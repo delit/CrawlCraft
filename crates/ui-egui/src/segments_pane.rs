@@ -12,6 +12,7 @@ use crate::theme::Theme;
 use crate::widgets::{DataTable, Glyph, TableState, light_button};
 use crawlcraft_core::Analysis;
 use crawlcraft_core::segments::Pick;
+use crawlcraft_engine::issues::IssueChanges;
 use crawlcraft_engine::segments::{self, Row, View};
 
 /// The tab's choices and its last counts, kept between frames.
@@ -19,22 +20,24 @@ use crawlcraft_engine::segments::{self, Row, View};
 pub struct SegmentsView {
     pub view: View,
     tables: std::collections::HashMap<View, TableState>,
-    /// The counts, and the data generation they were worked out from.
-    rows: Option<(u64, Arc<Vec<Row>>)>,
+    /// The counts, and the data generation and issue changes they were worked out from.
+    rows: Option<(u64, IssueChanges, Arc<Vec<Row>>)>,
 }
 
-/// The segments' counts, worked out again when the results or the segments change.
+/// The segments' counts, worked out again when the results, the segments or the issues'
+/// settings change.
 pub fn rows(shell: &mut Shell) -> Arc<Vec<Row>> {
     let g = shell.session.view_generation();
-    if let Some((at, rows)) = &shell.segments_view.rows
+    let config = shell.session.config();
+    if let Some((at, changes, rows)) = &shell.segments_view.rows
         && *at == g
+        && *changes == config.issue_changes
     {
         return rows.clone();
     }
     let a = shell.analysis();
-    let th = shell.session.config().thresholds;
-    let rows = Arc::new(shell.session.with_data(|d| segments::rows(&d.records, &a, &th)));
-    shell.segments_view.rows = Some((g, rows.clone()));
+    let rows = Arc::new(shell.session.with_data(|d| segments::rows(&d.records, &a, &config)));
+    shell.segments_view.rows = Some((g, config.issue_changes, rows.clone()));
     rows
 }
 
@@ -57,14 +60,20 @@ pub fn pick_colour(a: &Analysis, pick: Pick) -> Option<Color32> {
     a.segments.get(usize::from(i)).map(|s| crate::segments_window::colour(s.colour))
 }
 
-pub fn show(shell: &mut Shell, ui: &mut Ui) {
-    let rows = rows(shell);
-    let view = shell.segments_view.view;
-    // The bar: which counts, Export, and the way to the settings.
+/// The strip of controls at the top of a side tab, or of a part of one.
+pub fn bar(ui: &mut Ui) -> Ui {
     let bar = ui.allocate_exact_size(vec2(ui.available_width(), Theme::FILTER_BAR_HEIGHT), Sense::hover()).0;
     let row = Rect::from_min_size(pos2(bar.left() + 6.5, bar.top() + Theme::BAR_INSET), vec2(bar.width() - 13.0, Theme::CONTROL_HEIGHT));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)));
     child.spacing_mut().item_spacing = vec2(6.0, 0.0);
+    child
+}
+
+pub fn show(shell: &mut Shell, ui: &mut Ui) {
+    let rows = rows(shell);
+    let view = shell.segments_view.view;
+    // The bar: which counts, Export, and the way to the settings.
+    let mut child = bar(ui);
     egui::ComboBox::from_id_salt("segments_view").width(150.0).selected_text(tr(view.label())).show_ui(&mut child, |ui| {
         for v in View::ALL {
             if crate::widgets::dropdown_item(ui, v == view, &tr(v.label()), None).clicked() {
@@ -93,8 +102,10 @@ pub fn show(shell: &mut Shell, ui: &mut Ui) {
     let mut order: Vec<usize> = (0..rows.len()).collect();
     if let Some((col, asc)) = state.sort {
         let number = |i: usize| rows[i].cells(view).get(col).and_then(|c| c.parse::<f64>().ok()).unwrap_or(0.0);
+        // Each name is lowercased once, not once per comparison.
+        let lower: Vec<String> = if col == 0 { rows.iter().map(|r| name(r).to_lowercase()).collect() } else { Vec::new() };
         order.sort_by(|&x, &y| {
-            let o = if col == 0 { name(&rows[x]).to_lowercase().cmp(&name(&rows[y]).to_lowercase()) } else { number(x).total_cmp(&number(y)) };
+            let o = if col == 0 { lower[x].cmp(&lower[y]) } else { number(x).total_cmp(&number(y)) };
             if asc { o } else { o.reverse() }
         });
     }

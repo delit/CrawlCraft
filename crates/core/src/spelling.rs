@@ -309,13 +309,21 @@ enum Step {
 
 /// The text of a page's [cleaned](ContentArea::cleaned) content area, a paragraph a line.
 pub fn plain_text(html: &str, area: &ContentArea) -> String {
-    paragraphs(html, area, "").iter().map(|p| p.text.trim()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n")
+    plain_text_of(&Dom::parse(html), area)
+}
+
+/// [`plain_text`] of a page already read.
+pub fn plain_text_of(dom: &Dom, area: &ContentArea) -> String {
+    paragraphs_of(dom, area, "").iter().map(|p| p.text.trim()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n")
 }
 
 /// The text of a page's [cleaned](ContentArea::cleaned) content area in paragraphs, as written in
 /// `language`.
 pub fn paragraphs(html: &str, area: &ContentArea, language: &str) -> Vec<Paragraph> {
-    let dom = Dom::parse(html);
+    paragraphs_of(&Dom::parse(html), area, language)
+}
+
+fn paragraphs_of(dom: &Dom, area: &ContentArea, language: &str) -> Vec<Paragraph> {
     let mut out = Vec::new();
     let mut now = Paragraph::default();
     let mut included = usize::from(area.include.is_empty());
@@ -341,8 +349,18 @@ pub fn paragraphs(html: &str, area: &ContentArea, language: &str) -> Vec<Paragra
             continue;
         }
         let (class, id) = (dom.attr(n, "class"), dom.attr(n, "id"));
-        if SKIPPED.contains(&tag) || tag == "pre" || dom.attr(n, "hidden").is_some() || area.exclude.picks(tag, class, id) {
+        if SKIPPED.contains(&tag) || tag == "pre" || area.leaves_out(tag, class, id, dom.attr(n, "hidden").is_some()) {
             continue;
+        }
+        if tag == "img"
+            && area.alt_text
+            && included > 0
+            && let Some(alt) = dom.attr(n, "alt")
+        {
+            // Its own paragraph: the text around it reads on without it.
+            let around = std::mem::take(&mut now);
+            now.push(alt, skipped);
+            out.push(std::mem::replace(&mut now, around));
         }
         if tag == "br" {
             out.push(std::mem::take(&mut now));
@@ -386,6 +404,14 @@ mod tests {
         assert_eq!(text, ["A title", "One", "Two bold, fn main.", "three", "four", "Go", "on", "Five", "Altı six"]);
         let skipped = |p: &Paragraph| p.skip.iter().map(|r| p.text[r.clone()].to_string()).collect::<Vec<_>>();
         assert_eq!((skipped(&p[2]), skipped(&p[8])), (vec!["fn main".to_string()], vec!["Altı".to_string()]));
+    }
+
+    #[test]
+    fn hidden_and_alt_text_are_read_as_the_content_area_says() {
+        let html = "<body>Red <img alt='A shoe' src=a> shoes<p hidden>Closed tab</p></body>";
+        let area = |alt_text, hidden| ContentArea { alt_text, hidden, ..ContentArea::default() };
+        assert_eq!(plain_text(html, &ContentArea::default()), "Red shoes\nClosed tab");
+        assert_eq!(plain_text(html, &area(true, false)), "A shoe\nRed shoes");
     }
 
     #[test]

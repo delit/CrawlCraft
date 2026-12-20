@@ -100,6 +100,9 @@ pub fn restart(shell: &mut Shell) {
     }
 }
 
+/// What the Upload file picker offers: only files [`read_file`] reads.
+const LIST_FILE_EXTENSIONS: [&str; 4] = ["txt", "csv", "tsv", "xml"];
+
 /// Reads a list file. Spreadsheet workbooks aren't read; a CSV export of one is.
 fn read_file(path: &std::path::Path) -> Result<String, String> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
@@ -107,11 +110,11 @@ fn read_file(path: &std::path::Path) -> Result<String, String> {
         return Err(tr("Spreadsheet workbooks can't be read yet: save the list as CSV or text."));
     }
     let bytes = std::fs::read(path).map_err(|e| format!("{} {e}", tr("The file couldn't be read:")))?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(crawlcraft_core::urls::list_file_text(path, String::from_utf8_lossy(&bytes).into_owned()))
 }
 
 fn from_file(shell: &mut Shell) {
-    let picked = rfd::FileDialog::new().set_title(tr("Upload URL List")).add_filter(tr("URL lists"), &["txt", "csv", "tsv", "xml", "xlsx", "xls"]).pick_file();
+    let picked = rfd::FileDialog::new().set_title(tr("Upload URL List")).add_filter(tr("URL lists"), &LIST_FILE_EXTENSIONS).pick_file();
     let Some(path) = picked else { return };
     let is_xml = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xml"));
     if is_xml {
@@ -250,5 +253,22 @@ pub fn dialog(shell: &mut Shell, ctx: &egui::Context) {
         }
     } else if cancel || !open {
         shell.list_dialog = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LIST_FILE_EXTENSIONS, read_file};
+
+    #[test]
+    fn the_upload_picker_offers_only_files_that_can_be_read() {
+        let dir = std::env::temp_dir().join(format!("crawlcraft-list-files-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for ext in LIST_FILE_EXTENSIONS {
+            let path = dir.join(format!("list.{ext}"));
+            std::fs::write(&path, "https://example.com/\n").unwrap();
+            assert!(read_file(&path).is_ok(), "the picker offers .{ext}, but it is refused");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

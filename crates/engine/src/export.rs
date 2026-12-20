@@ -4,11 +4,13 @@ use std::io::Write;
 use std::path::Path;
 
 use crawlcraft_core::tabs::matches;
-use crawlcraft_core::{Analysis, FilterId, PageRecord, TabId, Thresholds};
+use crawlcraft_core::{Analysis, Column, FilterId, PageRecord, TabId, Thresholds};
 
-use crate::issues::Issue;
 use crate::overview::FilterCounts;
-use crate::session::CrawlData;
+use crate::session::{CrawlData, replace_file};
+
+/// The byte order mark that opens every CSV file, so Excel reads the UTF-8 text as UTF-8 and not as the local code page.
+pub(crate) const BOM: &[u8] = b"\xEF\xBB\xBF";
 
 /// A cell of a CSV line. Crawled text that a spreadsheet would run as a formula gets a `'` before it.
 pub(crate) fn field(s: &str) -> String {
@@ -21,14 +23,14 @@ fn is_formula(s: &str) -> bool {
     s.starts_with(['=', '+', '-', '@', '\t', '\r']) && s.len() > 1 && s.parse::<f64>().is_err()
 }
 
-/// `tab`'s column headers, as the table shows them.
-pub fn headers(tab: TabId, a: &Analysis) -> Vec<String> {
-    tab.columns_in(a).iter().map(|c| c.header_in(a)).collect()
+/// The columns' headings, as the table shows them.
+pub fn headers(columns: &[Column], a: &Analysis) -> Vec<String> {
+    columns.iter().map(|c| c.header_in(a)).collect()
 }
 
-/// One record's cells under `tab`'s columns, as the table shows them.
-pub fn cells(r: &PageRecord, tab: TabId, a: &Analysis) -> Vec<String> {
-    tab.columns_in(a).iter().map(|c| c.value(r, a)).collect()
+/// One record's cells under `columns`, as the table shows them.
+pub fn cells(r: &PageRecord, columns: &[Column], a: &Analysis) -> Vec<String> {
+    columns.iter().map(|c| c.value(r, a)).collect()
 }
 
 /// The records `tab`/`filter` shows, in crawl order.
@@ -36,64 +38,55 @@ pub fn shown<'a>(data: &'a CrawlData, a: &'a Analysis, th: &'a Thresholds, tab: 
     data.records.iter().filter(move |r| matches(tab, filter, r, a, th))
 }
 
-/// Writes `tab`'s headers and then a row for each record to `path`; returns how many rows.
-fn write_rows<'a>(tab: TabId, a: &Analysis, records: impl Iterator<Item = &'a PageRecord>, path: &Path) -> std::io::Result<usize> {
+/// Writes the headings and then a row for each record to `path`; returns how many rows.
+fn write_rows<'a>(columns: &[Column], a: &Analysis, records: impl Iterator<Item = &'a PageRecord>, path: &Path) -> std::io::Result<usize> {
     let line = |cells: Vec<String>| cells.iter().map(|c| field(c)).collect::<Vec<_>>().join(",");
-    let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
-    writeln!(f, "{}", line(headers(tab, a)))?;
-    let mut n = 0;
-    for r in records {
-        writeln!(f, "{}", line(cells(r, tab, a)))?;
-        n += 1;
-    }
-    f.flush()?;
-    Ok(n)
+    replace_file(path, |f| {
+        f.write_all(BOM)?;
+        writeln!(f, "{}", line(headers(columns, a)))?;
+        let mut n = 0;
+        for r in records {
+            writeln!(f, "{}", line(cells(r, columns, a)))?;
+            n += 1;
+        }
+        Ok(n)
+    })
 }
 
 /// Writes the rows of `tab`/`filter` to `path` and returns how many were written.
 pub fn csv(data: &CrawlData, a: &Analysis, th: &Thresholds, tab: TabId, filter: FilterId, path: &Path) -> std::io::Result<usize> {
-    write_rows(tab, a, shown(data, a, th, tab, filter), path)
+    write_rows(&tab.columns_in(filter, a), a, shown(data, a, th, tab, filter), path)
 }
 
-/// Writes the rows of the given URLs, in that order, with `tab`'s columns; returns how many were
+/// Writes the rows of the given URLs, in that order, under `columns`; returns how many were
 /// written. A URL that isn't in the crawl is left out.
-pub fn rows_csv(data: &CrawlData, a: &Analysis, tab: TabId, urls: &[String], path: &Path) -> std::io::Result<usize> {
-    write_rows(tab, a, urls.iter().filter_map(|u| data.get(u)), path)
+pub fn rows_csv(data: &CrawlData, a: &Analysis, columns: &[Column], urls: &[String], path: &Path) -> std::io::Result<usize> {
+    write_rows(columns, a, urls.iter().filter_map(|u| data.get(u)), path)
 }
 
 /// List mode: writes the uploaded URLs in upload order with the Internal tab's columns. A URL not
 /// crawled (yet) gets its address and empty cells, so the file lines up with the list; one the
 /// Respect switches left out of the results still gets its row.
 pub fn list_csv(data: &CrawlData, a: &Analysis, path: &Path) -> std::io::Result<usize> {
-    let cols = TabId::Internal.columns();
-    let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
-    writeln!(f, "{}", cols.iter().map(|c| field(c.header())).collect::<Vec<_>>().join(","))?;
-    for url in &data.list_order {
-        let line = match data.crawled(url) {
-            Some(r) => cols.iter().map(|c| field(&c.value(r, a))).collect::<Vec<_>>(),
-            None => {
-                let mut cells = vec![String::new(); cols.len()];
-                if let Some(c) = cells.first_mut() {
-                    *c = field(url);
+    let cols = TabId::Internal.columns_in(FilterId::All, a);
+    replace_file(path, |f| {
+        f.write_all(BOM)?;
+        writeln!(f, "{}", headers(&cols, a).iter().map(|h| field(h)).collect::<Vec<_>>().join(","))?;
+        for url in &data.list_order {
+            let line = match data.crawled(url) {
+                Some(r) => cols.iter().map(|c| field(&c.value(r, a))).collect::<Vec<_>>(),
+                None => {
+                    let mut cells = vec![String::new(); cols.len()];
+                    if let Some(c) = cells.first_mut() {
+                        *c = field(url);
+                    }
+                    cells
                 }
-                cells
-            }
-        };
-        writeln!(f, "{}", line.join(","))?;
-    }
-    f.flush()?;
-    Ok(data.list_order.len())
-}
-
-/// Writes the Issues list (name, kind, priority, URLs, % of total).
-pub fn issues_csv(issues: &[Issue], path: &Path) -> std::io::Result<usize> {
-    let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
-    writeln!(f, "Issue Name,Issue Type,Issue Priority,URLs,% of Total")?;
-    for i in issues {
-        writeln!(f, "{},{},{},{},{:.2}", field(&i.name), i.kind.label(), i.priority.label(), i.urls, i.percent)?;
-    }
-    f.flush()?;
-    Ok(issues.len())
+            };
+            writeln!(f, "{}", line.join(","))?;
+        }
+        Ok(data.list_order.len())
+    })
 }
 
 /// One line of the crawl overview: a tab's filter, its label and how many URLs it shows.
@@ -122,19 +115,20 @@ pub fn overview(counts: &FilterCounts, a: &Analysis, th: &Thresholds) -> Vec<Ove
 
 /// Writes every tab and filter with its URL count and share of the tab.
 pub fn overview_csv(counts: &FilterCounts, a: &Analysis, th: &Thresholds, path: &Path) -> std::io::Result<usize> {
-    let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
-    writeln!(f, "Tab,Filter,URLs,% of Total")?;
-    writeln!(f, "Summary,Total URLs Encountered,{},", counts.total)?;
-    writeln!(f, "Summary,Total Internal URLs,{},", counts.internal)?;
-    writeln!(f, "Summary,Total External URLs,{},", counts.external)?;
-    writeln!(f, "Summary,Total Internal Indexable URLs,{},", counts.internal_indexable)?;
-    writeln!(f, "Summary,Total Internal Non-Indexable URLs,{},", counts.internal_non_indexable)?;
-    let lines = overview(counts, a, th);
-    for l in &lines {
-        writeln!(f, "{},{},{},{:.2}", field(l.tab.title()), field(&l.label), l.urls, l.percent)?;
-    }
-    f.flush()?;
-    Ok(5 + lines.len())
+    replace_file(path, |f| {
+        f.write_all(BOM)?;
+        writeln!(f, "Tab,Filter,URLs,% of Total")?;
+        writeln!(f, "Summary,Total URLs Encountered,{},", counts.total)?;
+        writeln!(f, "Summary,Total Internal URLs,{},", counts.internal)?;
+        writeln!(f, "Summary,Total External URLs,{},", counts.external)?;
+        writeln!(f, "Summary,Total Internal Indexable URLs,{},", counts.internal_indexable)?;
+        writeln!(f, "Summary,Total Internal Non-Indexable URLs,{},", counts.internal_non_indexable)?;
+        let lines = overview(counts, a, th);
+        for l in &lines {
+            writeln!(f, "{},{},{},{:.2}", field(l.tab.title()), field(&l.label), l.urls, l.percent)?;
+        }
+        Ok(5 + lines.len())
+    })
 }
 
 #[cfg(test)]

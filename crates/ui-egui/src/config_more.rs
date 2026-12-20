@@ -5,7 +5,7 @@ use crate::Shell;
 use crate::config_pages::{lines, section};
 use crate::config_window::Page;
 use crate::i18n::{settings_file, tr};
-use crate::pages_dialog::{field, number, spin, switch};
+use crate::pages_dialog::{field, number, number_with, switch};
 use crate::theme::Theme;
 use crawlcraft_core::CrawlConfig;
 use crawlcraft_core::config::{AGENT_PRESETS, Normalise, default_agent};
@@ -30,13 +30,7 @@ pub fn content(shell: &mut Shell, ui: &mut Ui, page: Page) {
     match page {
         Page::RobotsSettings => crate::robots_window::settings(ui, c),
         Page::UrlRewriting => rewriting(ui, c, &mut st.test_rewrite, &mut st.row),
-        Page::Cdns => {
-            section(ui, "Hosts", None, |ui| {
-                ui.label(egui::RichText::new(tr("One host or URL prefix a line; links to them count as internal.")).color(Theme::c().text_muted));
-                ui.add_space(6.0);
-                lines(ui, &mut c.cdns, 10, f32::INFINITY, "cdn.example.com");
-            });
-        }
+        Page::Cdns => cdns(ui, c, &mut st.test_cdn),
         Page::Include => matcher(ui, c, &mut st.test_include, true),
         Page::ExcludeUrls => matcher(ui, c, &mut st.test_exclude, false),
         Page::ContentArea => content_area(ui, c),
@@ -48,8 +42,8 @@ pub fn content(shell: &mut Shell, ui: &mut Ui, page: Page) {
         Page::Speed => speed(ui, c),
         Page::UserAgent => user_agent(ui, c),
         Page::HttpHeader => headers(ui, c, &mut st.row),
-        Page::CustomSearch => crate::custom_window::searches(ui, &mut c.custom_searches),
-        Page::CustomExtraction => crate::custom_window::extractors(ui, &mut c.extractors),
+        Page::CustomSearch => crate::custom_window::searches(ui, &mut c.custom_searches, &mut st.row, &mut st.bulk_search, &mut st.search_problem),
+        Page::CustomExtraction => crate::custom_window::extractors(ui, &mut c.extractors, &mut st.row, &mut st.extractor_problem),
         Page::PageSpeedApi => crate::pagespeed::page(ui, c, &mut st.pagespeed),
         Page::Ai => crate::ai_panes::page(shell, ui),
         Page::StandardsAuth => crate::login_panes::standards(shell, ui),
@@ -59,8 +53,8 @@ pub fn content(shell: &mut Shell, ui: &mut Ui, page: Page) {
     }
 }
 
-fn normalise(ui: &mut Ui, id: &str, label: &str, v: &mut Normalise) {
-    field(ui, &tr(label), "", |ui| {
+fn normalise(ui: &mut Ui, id: &str, label: &str, help: &str, v: &mut Normalise) {
+    field(ui, &tr(label), &tr(help), |ui| {
         egui::ComboBox::from_id_salt(id).selected_text(tr(v.label())).width(180.0).show_ui(ui, |ui| {
             for n in Normalise::ALL {
                 if crate::widgets::dropdown_item(ui, *v == n, &tr(n.label()), None).clicked() {
@@ -74,8 +68,14 @@ fn normalise(ui: &mut Ui, id: &str, label: &str, v: &mut Normalise) {
 fn rewriting(ui: &mut Ui, c: &mut CrawlConfig, test: &mut String, selected: &mut Option<usize>) {
     let r = &mut c.rewrite;
     section(ui, "Normalisation", None, |ui| {
-        normalise(ui, "cfg_www", "www.", &mut r.www);
-        normalise(ui, "cfg_slash", "Trailing Slash", &mut r.trailing_slash);
+        normalise(ui, "cfg_www", "www.", "Choose the form the site redirects to. It is only added to a domain without a subdomain.", &mut r.www);
+        normalise(
+            ui,
+            "cfg_slash",
+            "Trailing Slash",
+            "At the end of the path. Addresses of files, such as /guide.pdf, stay as they are.",
+            &mut r.trailing_slash,
+        );
         field(
             ui,
             &tr("Percent Encoding Mode"),
@@ -93,8 +93,8 @@ fn rewriting(ui: &mut Ui, c: &mut CrawlConfig, test: &mut String, selected: &mut
                 shown.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, &name));
             },
         );
-        switch(ui, &mut r.https, &tr("Convert HTTP to HTTPS"), "");
-        switch(ui, &mut r.lowercase, &tr("Lowercase discovered URLs"), "");
+        switch(ui, &mut r.https, &tr("Convert HTTP to HTTPS"), &tr("Both forms of a page are crawled as one URL."));
+        switch(ui, &mut r.lowercase, &tr("Lowercase discovered URLs"), &tr("URLs that differ only in their capital letters are crawled as one."));
     });
     section(ui, "Remove Parameters", None, |ui| {
         lines(ui, &mut r.remove_params, 5, f32::INFINITY, "One parameter name a line");
@@ -191,6 +191,39 @@ fn rewrite_test(ui: &mut Ui, c: &CrawlConfig, test: &mut String) {
     }
 }
 
+/// The hosts that count as internal, and a box to try a URL against a start URL.
+fn cdns(ui: &mut Ui, c: &mut CrawlConfig, test: &mut [String; 2]) {
+    section(ui, "Hosts", None, |ui| {
+        ui.label(egui::RichText::new(tr("One host or URL prefix a line; links to them count as internal.")).color(Theme::c().text_muted));
+        ui.add_space(6.0);
+        lines(ui, &mut c.cdns, 10, f32::INFINITY, "cdn.example.com");
+    });
+    section(ui, "Test", None, |ui| {
+        for ((label, hint), text) in
+            [("Start URL", "https://www.example.com/"), ("Test URL", "https://cdn.example.com/style.css")].into_iter().zip(test.iter_mut())
+        {
+            field(ui, &tr(label), "", |ui| {
+                let edit = ui.add(egui::TextEdit::singleline(text).hint_text(hint).desired_width(Theme::URL_FIELD));
+                edit.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, tr(label)));
+            });
+        }
+        if test.iter().any(|t| t.trim().is_empty()) {
+            return;
+        }
+        let [start, url] = test.each_ref().map(|t| crawlcraft_core::urls::parse_start(t));
+        let result = match (
+            start,
+            url,
+            UrlRules::compile(&CrawlConfig { cdns: c.cdns.clone(), crawl_all_subdomains: c.crawl_all_subdomains, ..CrawlConfig::default() }),
+        ) {
+            (Some(start), Some(url), Ok(rules)) => tr(if rules.is_internal(&start, &url) { "Internal" } else { "External" }),
+            _ => tr("Input URL invalid"),
+        };
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new(result).strong());
+    });
+}
+
 /// Include or Exclude: the pattern box and a tester.
 fn matcher(ui: &mut Ui, c: &mut CrawlConfig, test: &mut String, include: bool) {
     let list = if include { &mut c.include } else { &mut c.exclude };
@@ -260,6 +293,10 @@ fn content_area(ui: &mut Ui, c: &mut CrawlConfig) {
         ui.add_space(6.0);
     };
     let area = &mut c.content_area;
+    section(ui, "", None, |ui| {
+        switch(ui, &mut area.alt_text, &tr("Count Alt Text"), &tr("Images' alt text is part of the content."));
+        switch(ui, &mut area.hidden, &tr("Count Hidden Elements"), &tr("Elements with the HTML attribute hidden, such as closed tabs, count like any other."));
+    });
     section(ui, "Include", None, |ui| {
         muted(ui, "Only text inside these counts as content. With nothing here, the whole body does. One a line.");
         lists(ui, &mut area.include, ["main", "article-body", "content"]);
@@ -322,6 +359,7 @@ fn markdown(ui: &mut Ui, m: &mut crawlcraft_core::config::MarkdownExport) {
         switch(ui, &mut m.links, &tr("Links"), &tr("Without them, only their text stays."));
         switch(ui, &mut m.images, &tr("Images"), &tr("Their address and alt text; the image files aren't saved."));
         switch(ui, &mut m.tables, &tr("Tables"), &tr("Without them, their cells are written as plain text."));
+        switch(ui, &mut m.hidden, &tr("Hidden Elements"), &tr("Elements with the HTML attribute hidden, such as closed tabs. Search engines read them too."));
     });
 }
 
@@ -329,21 +367,25 @@ fn markdown(ui: &mut Ui, m: &mut crawlcraft_core::config::MarkdownExport) {
 fn link_positions(ui: &mut Ui, c: &mut CrawlConfig, test: &mut String) {
     section(ui, "Positions", None, |ui| {
         let help = tr(
-            "The first pattern that matches a link's whole path names its position. A link's path lists the elements it sits in, each with its id and class, as in /html/body/footer[@class='site']/a.",
+            "The first pattern found in a link's path names its position. A link's path lists the elements it sits in, each with its id and class, as in /html/body/footer[@class='site']/a.",
         );
         ui.label(egui::RichText::new(help).color(Theme::c().text_muted));
         ui.add_space(8.0);
         let list = &mut c.link_positions;
         let (mut up, mut gone) = (None, None);
-        egui::Grid::new("cfg_link_positions").num_columns(4).spacing([8.0, 4.0]).show(ui, |ui| {
+        let last = list.len().saturating_sub(1);
+        egui::Grid::new("cfg_link_positions").num_columns(5).spacing([8.0, 4.0]).show(ui, |ui| {
             ui.label(egui::RichText::new(tr("Name")).strong());
             ui.label(egui::RichText::new(tr("Regular Expression")).strong());
             ui.end_row();
             for (i, (name, pattern)) in list.iter_mut().enumerate() {
                 named(&ui.add_sized([130.0, 22.0], egui::TextEdit::singleline(name).hint_text(tr("Enter name"))), &tr("Name"));
-                named(&ui.add_sized([300.0, 22.0], egui::TextEdit::singleline(pattern).hint_text("/footer")), &tr("Regular Expression"));
+                named(&ui.add_sized([215.0, 22.0], egui::TextEdit::singleline(pattern).hint_text("/footer")), &tr("Regular Expression"));
                 if ui.add_enabled(i > 0, egui::Button::new(tr("Move Up"))).clicked() {
                     up = Some(i);
+                }
+                if ui.add_enabled(i < last, egui::Button::new(tr("Move Down"))).clicked() {
+                    up = Some(i + 1);
                 }
                 if ui.button(tr("Remove")).clicked() {
                     gone = Some(i);
@@ -367,6 +409,9 @@ fn link_positions(ui: &mut Ui, c: &mut CrawlConfig, test: &mut String) {
             if ui.button(tr("Add")).clicked() {
                 // Above the last one, which by default takes whatever is left.
                 list.insert(list.len().saturating_sub(1), (String::new(), String::new()));
+            }
+            if ui.add_enabled(!list.is_empty(), egui::Button::new(tr("Delete All"))).clicked() {
+                list.clear();
             }
             if ui.button(tr("Reset to Default")).clicked() {
                 *list = crawlcraft_core::config::default_link_positions();
@@ -424,21 +469,25 @@ fn match_status(r: &UrlRules, url: &str, include: bool) -> String {
 
 fn speed(ui: &mut Ui, c: &mut CrawlConfig) {
     section(ui, "", None, |ui| {
-        number(ui, &tr("Max Threads"), &mut c.max_threads, 1..=32);
         switch(ui, &mut c.limit_rate, &tr("Limit URL/s"), &tr("Keep the crawl from asking a site for too much at once."));
-        field(ui, &tr("Max URL/s"), "", |ui| {
-            ui.add_enabled_ui(c.limit_rate, |ui| spin(ui, &mut c.max_urls_per_sec, 0.1..=1000.0));
-        });
-    });
-    section(ui, &tr("Auto Throttle"), None, |ui| {
         switch(
             ui,
             &mut c.auto_throttle,
             &tr("Auto Throttle"),
             &tr("Slows down for a host that answers 429 or 503 or drops connections, then speeds up again step by step. A slow answer alone changes nothing."),
         );
+        number_with(
+            ui,
+            &tr("Max Threads"),
+            &tr("How many URLs are fetched at once. More is faster, but harder on the site and on memory."),
+            &mut c.max_threads,
+            1..=32,
+        );
+        ui.add_enabled_ui(c.limit_rate, |ui| number(ui, &tr("Max URL/s"), &mut c.max_urls_per_sec, 0.1..=1000.0));
+    });
+    section(ui, "When a Site Pushes Back", None, |ui| {
         ui.add_enabled_ui(c.auto_throttle, |ui| {
-            number(ui, &tr("Rate Limited Retries"), &mut c.rate_limit_retries, 0..=20);
+            number_with(ui, &tr("Rate Limited Retries"), &tr("How often a URL that answered 429 or 503 is asked again."), &mut c.rate_limit_retries, 0..=20);
             switch(
                 ui,
                 &mut c.pause_on_unreachable,

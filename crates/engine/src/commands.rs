@@ -7,6 +7,7 @@ use crawlcraft_core::{FilterId, Scope, TabId};
 
 use crate::export;
 use crate::links::LinkTable;
+use crate::reports::DetailTable;
 use crate::session::Session;
 
 /// A registered command id with its description.
@@ -55,6 +56,7 @@ pub const COMMANDS: &[CommandInfo] = &[
     CommandInfo { id: "export.issues", description: "Write the Issues list to a CSV file" },
     CommandInfo { id: "export.overview", description: "Write every tab and filter count (the crawl overview) to a CSV file" },
     CommandInfo { id: "segments.show", description: "Show only one segment's URLs in the tables, counts and exports, or the whole crawl" },
+    CommandInfo { id: "export.structure", description: "Write the Site Structure, Crawl Depth or Response Times table to a CSV file" },
     CommandInfo { id: "export.segments", description: "Write one view of the Segments tab to a CSV file" },
     CommandInfo { id: "export.report", description: "Write one of the Reports menu's reports (chains, pagination, summaries...) to a CSV file" },
     CommandInfo { id: "library.save", description: "Save the crawl to the crawl library under an id" },
@@ -77,6 +79,12 @@ pub enum Command {
     Clear,
     Respider(Vec<String>),
     Remove(Vec<String>),
+    /// Puts another title and description on a crawled page, as the SERP Snippet tab does.
+    SetSnippet {
+        url: String,
+        title: String,
+        description: String,
+    },
     /// Asks the PageSpeed API about these crawled pages; none means every one without an answer.
     RequestPageSpeed(Vec<String>),
     /// Runs the AI prompts on these crawled pages; none means every one without an answer.
@@ -110,6 +118,7 @@ pub enum Command {
     },
     ExportRows {
         tab: TabId,
+        filter: FilterId,
         urls: Vec<String>,
         path: PathBuf,
     },
@@ -122,6 +131,25 @@ pub enum Command {
     },
     ExportLanguageErrors {
         urls: Vec<String>,
+        path: PathBuf,
+    },
+    /// Writes a table of the lower window for these pages.
+    ExportDetails {
+        table: DetailTable,
+        urls: Vec<String>,
+        path: PathBuf,
+    },
+    /// Writes a table worked out for the window.
+    ExportTable {
+        table: crate::reports::Table,
+        path: PathBuf,
+    },
+    /// Writes a page's HTML, visible content or Markdown, as the View Source tab shows it, or its
+    /// screenshot.
+    ExportSource {
+        url: String,
+        rendered: bool,
+        what: crate::bulk::PageFile,
         path: PathBuf,
     },
     ExportSitemap(PathBuf),
@@ -138,6 +166,8 @@ pub enum Command {
     ShowSegment(crawlcraft_core::segments::Pick),
     /// Writes one view of the Segments tab.
     ExportSegments(crate::segments::View, PathBuf),
+    /// Writes a table of the Site Structure or Response Times tab.
+    ExportStructure(crate::site_structure::Sheet, PathBuf),
     LibrarySave {
         dir: PathBuf,
         id: String,
@@ -181,6 +211,7 @@ impl Command {
             Command::Clear => "crawl.clear",
             Command::Respider(_) => "crawl.respider",
             Command::Remove(_) => "crawl.remove",
+            Command::SetSnippet { .. } => "crawl.snippet",
             Command::RequestPageSpeed(_) => "pagespeed.request",
             Command::RequestAi(_) => "ai.request",
             Command::CheckLanguage(_) => "spelling.check",
@@ -199,6 +230,9 @@ impl Command {
             Command::ExportRows { .. } => "export.rows",
             Command::ExportLinks { .. } => "export.links",
             Command::ExportLanguageErrors { .. } => "export.language_errors",
+            Command::ExportDetails { .. } => "export.details",
+            Command::ExportTable { .. } => "export.table",
+            Command::ExportSource { .. } => "export.source",
             Command::ExportSitemap(_) => "export.sitemap",
             Command::ExportImagesSitemap(_) => "export.images_sitemap",
             Command::ExportList(_) => "export.list",
@@ -208,6 +242,7 @@ impl Command {
             Command::ExportBulk(..) => "export.bulk",
             Command::ExportMulti(_) => "export.multi",
             Command::ExportSegments(..) => "export.segments",
+            Command::ExportStructure(..) => "export.structure",
             Command::ShowSegment(_) => "segments.show",
             Command::LibrarySave { .. } => "library.save",
             Command::LibraryOpen { .. } => "library.open",
@@ -259,6 +294,10 @@ impl Session {
             }
             Command::Respider(urls) => self.respider(&urls).map(|n| format!("Crawling again: {n}")),
             Command::Remove(urls) => self.remove(&urls).map(|n| format!("Removed: {n}")),
+            Command::SetSnippet { url, title, description } => {
+                self.set_snippet(&url, &title, &description);
+                Ok("Title and description changed".into())
+            }
             Command::RequestAi(urls) => self.request_ai(&urls).map(|n| format!("AI requests to send: {n}")),
             Command::RequestPageSpeed(urls) => self.request_pagespeed(&urls).map(|n| format!("Asking the PageSpeed API: {n}")),
             Command::CheckLanguage(urls) => self.check_language(&urls).map(|n| format!("Checking pages again: {n}")),
@@ -289,21 +328,32 @@ impl Session {
                 Ok(format!("Saved the configuration to {}", path.display()))
             }
             Command::ExportCsv { tab, filter, path } => self.write_tab(tab, filter, &path).map(|n| format!("Exported {n} rows to {}", path.display())),
-            Command::ExportRows { tab, urls, path } => {
+            Command::ExportRows { tab, filter, urls, path } => {
                 let a = self.analysis();
-                let n = self.with_data(|d| export::rows_csv(d, &a, tab, &urls, &path)).map_err(|e| format!("Couldn't write {}: {e}", path.display()))?;
+                let n = self
+                    .with_data(|d| export::rows_csv(d, &a, &tab.columns_in(filter, &a), &urls, &path))
+                    .map_err(|e| format!("Couldn't write {}: {e}", path.display()))?;
                 Ok(format!("Exported {n} rows to {}", path.display()))
             }
             Command::ExportLinks { table, urls, view, path } => {
                 let phrases = self.config().non_descriptive_anchors;
                 let t = self.with_data(|d| crate::links::table(d, table, &urls, &view, &phrases));
-                let n = crate::reports::csv(&t, &path).map_err(|e| format!("Couldn't write {}: {e}", path.display()))?;
-                Ok(format!("Exported {n} rows to {}", path.display()))
+                write_table(&t, &path)
             }
             Command::ExportLanguageErrors { urls, path } => {
                 let table = self.with_data(|d| crate::proofing::errors_table(urls.iter().filter_map(|u| d.get(u))));
-                let n = crate::reports::csv(&table, &path).map_err(|e| format!("Couldn't write {}: {e}", path.display()))?;
-                Ok(format!("Exported {n} rows to {}", path.display()))
+                write_table(&table, &path)
+            }
+            Command::ExportDetails { table, urls, path } => {
+                let analysis = self.analysis();
+                write_table(&self.with_data(|d| table.build(d, &analysis.options, &urls)), &path)
+            }
+            Command::ExportTable { table, path } => write_table(&table, &path),
+            Command::ExportSource { url, rendered, what, path } => {
+                let config = self.config();
+                let file = self.with_data(|d| d.get(&url).and_then(|r| crate::bulk::page_bytes(what, rendered, r, &config)));
+                std::fs::write(&path, file.ok_or("The page has no such text")?).map_err(|e| format!("Couldn't write {}: {e}", path.display()))?;
+                Ok(format!("Saved the page to {}", path.display()))
             }
             Command::ExportSitemap(path) => self.export_sitemap(false, &path),
             Command::ExportImagesSitemap(path) => self.export_sitemap(true, &path),
@@ -337,14 +387,18 @@ impl Session {
                 Ok(if pick == crawlcraft_core::segments::Pick::All { "Showing the whole crawl" } else { "Showing one segment" }.into())
             }
             Command::ExportSegments(view, path) => {
-                let th = self.config().thresholds;
+                let config = self.config();
                 let a = self.analysis();
                 if a.segments.is_empty() {
                     return Err(NO_SEGMENTS.into());
                 }
-                let table = self.with_data(|d| crate::segments::table(&d.records, &a, &th, view));
-                let n = crate::reports::csv(&table, &path).map_err(|e| format!("Couldn't write {}: {e}", path.display()))?;
-                Ok(format!("Exported {n} rows to {}", path.display()))
+                let table = self.with_data(|d| crate::segments::table(&d.records, &a, &config, view));
+                write_table(&table, &path)
+            }
+            Command::ExportStructure(sheet, path) => {
+                let a = self.analysis();
+                let table = self.with_data(|d| sheet.table(&d.records, &a));
+                write_table(&table, &path)
             }
             Command::ExportBulk(bulk, path) => {
                 let n = self.write_bulk(bulk, &path, false)?;
@@ -367,9 +421,8 @@ impl Session {
 
     /// Writes the Issues list; returns how many issues.
     pub(crate) fn write_issues_overview(&mut self, path: &Path) -> Result<usize, String> {
-        let th = self.config().thresholds;
-        let list = crate::issues::list(&self.filter_counts(), &th);
-        export::issues_csv(&list, path).map_err(|e| format!("Couldn't write {}: {e}", path.display()))
+        let list = crate::issues::list(&self.filter_counts(), &self.config());
+        crate::reports::csv(&crate::issues::table(&list), path).map_err(|e| format!("Couldn't write {}: {e}", path.display()))
     }
 
     /// Writes the rows of a tab's filter; returns how many.
@@ -396,7 +449,7 @@ impl Session {
 
     /// Writes a report; returns how many rows.
     pub(crate) fn write_report(&mut self, report: crate::reports::Report, path: &Path) -> Result<usize, String> {
-        let th = self.config().thresholds;
+        let config = self.config();
         // A report is about the whole crawl: a chain or a missing link back can cross segments.
         let (a, counts) = self.whole();
         if report == crate::reports::Report::OrphanPages && a.waits_for(TabId::Sitemaps, FilterId::OrphanUrls).is_some() {
@@ -412,7 +465,7 @@ impl Session {
         if of_language && self.with_data(|d| crate::proofing::checked(&d.records)) == 0 {
             return Err("This report needs the spelling or grammar check: switch it on in Configuration › Content › Spelling & Grammar".into());
         }
-        let table = self.with_data(|d| crate::reports::build(report, d, &a, &th, &counts));
+        let table = self.with_data(|d| crate::reports::build(report, d, &a, &config, &counts));
         crate::reports::csv(&table, path).map_err(|e| format!("Couldn't write {}: {e}", path.display()))
     }
 
@@ -446,4 +499,9 @@ impl Session {
         self.set_config(c);
         Ok(msg)
     }
+}
+/// Writes a table as CSV and says how much was written.
+fn write_table(table: &crate::reports::Table, path: &std::path::Path) -> Result<String, String> {
+    let n = crate::reports::csv(table, path).map_err(|e| format!("Couldn't write {}: {e}", path.display()))?;
+    Ok(format!("Exported {n} rows to {}", path.display()))
 }

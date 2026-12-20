@@ -3,6 +3,7 @@
 //! A record names the items it was crawled without ([`PageRecord::left_out`]), so a filter such as
 //! Missing never takes a title nobody read for one the page lacks, whatever is set later.
 
+use crate::columns::Many;
 use crate::page::PageRecord;
 use crate::tabs::{Column, Element, FilterId, TabId};
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,7 @@ pub enum Item {
     Indexability,
     WordCount,
     Readability,
+    TextRatio,
     Hash,
     PageSize,
     Forms,
@@ -49,6 +51,7 @@ impl Item {
             Item::Indexability => "Indexability",
             Item::WordCount => "Word Count",
             Item::Readability => "Readability",
+            Item::TextRatio => "Text to Code Ratio",
             Item::Hash => "Hash Value",
             Item::PageSize => "Page Size",
             Item::Forms => "Forms",
@@ -71,6 +74,7 @@ impl Item {
             Item::Indexability => "Only the Indexability columns. The filters that depend on it keep working.",
             Item::WordCount => "The Low Content Pages filter needs it.",
             Item::Readability => "The Readability filters need it.",
+            Item::TextRatio => "How much of the HTML is text a visitor reads.",
             Item::Hash => "The Exact Duplicates filter needs it.",
             Item::PageSize => "The filters on the size of images and documents and on the carbon rating need it.",
             Item::Forms => "The Security filters on forms need it.",
@@ -87,11 +91,11 @@ impl Item {
     fn of_column(c: Column) -> Option<Item> {
         use Column as C;
         Some(match c {
-            C::Title1 | C::Title1Length | C::Title1Pixels | C::HtmlTitle | C::JsTitle | C::Occurrences(Element::Title) => Item::PageTitle,
-            C::Meta1 | C::Meta1Length | C::Meta1Pixels | C::HtmlMeta | C::JsMeta | C::Occurrences(Element::Meta) => Item::MetaDescription,
-            C::Keywords1 | C::Keywords1Length | C::Occurrences(Element::Keywords) => Item::MetaKeywords,
-            C::H1First | C::H1FirstLength | C::H1Second | C::H1SecondLength | C::HtmlH1 | C::JsH1 | C::Occurrences(Element::H1) => Item::H1,
-            C::H2First | C::H2FirstLength | C::H2Second | C::H2SecondLength | C::Occurrences(Element::H2) => Item::H2,
+            C::Nth(Many::Title, ..) | C::HtmlTitle | C::JsTitle | C::Occurrences(Element::Title) => Item::PageTitle,
+            C::Nth(Many::Meta, ..) | C::HtmlMeta | C::JsMeta | C::Occurrences(Element::Meta) => Item::MetaDescription,
+            C::Nth(Many::Keywords, ..) | C::Occurrences(Element::Keywords) => Item::MetaKeywords,
+            C::Nth(Many::H1, ..) | C::HtmlH1 | C::JsH1 | C::Occurrences(Element::H1) => Item::H1,
+            C::Nth(Many::H2, ..) | C::Occurrences(Element::H2) => Item::H2,
             C::Indexability | C::IndexabilityStatus => Item::Indexability,
             C::WordCount | C::HtmlWordCount | C::JsWordCount | C::WordCountChange | C::JsWordPercent => Item::WordCount,
             C::Size | C::Transferred | C::TotalTransferred | C::Co2 | C::CarbonRating => Item::PageSize,
@@ -138,9 +142,23 @@ impl PageRecord {
         if self.has(Item::HttpHeaders) { &self.headers } else { &[] }
     }
 
-    /// The cookies the response set.
+    /// The cookies the response set, each with the host it is for and how long it lasts.
     pub fn cookies(&self) -> Vec<crate::cookies::Cookie> {
-        if self.has(Item::Cookies) { crate::cookies::from_headers(&self.headers) } else { Vec::new() }
+        if !self.has(Item::Cookies) {
+            return Vec::new();
+        }
+        let mut found = crate::cookies::from_headers(&self.headers);
+        if !found.is_empty() {
+            let host = url::Url::parse(&self.address).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
+            let sent = crate::cookies::sent_at(&self.headers);
+            for c in &mut found {
+                c.expiry = c.lasts(sent);
+                if c.domain.is_empty() {
+                    c.domain.clone_from(&host);
+                }
+            }
+        }
+        found
     }
 
     /// The page's kept HTML: the rendered one where the page was rendered.
@@ -158,10 +176,11 @@ impl PageRecord {
         }
         self.left_out.clone_from(items);
         if !self.has(Item::HttpHeaders) {
+            self.request_headers = Default::default();
             let cookies = self.has(Item::Cookies);
             self.headers.retain(|(name, _)| {
                 let is = |n: &&str| name.eq_ignore_ascii_case(n);
-                CHECKED_HEADERS.iter().any(&is) || (cookies && is(&"set-cookie"))
+                CHECKED_HEADERS.iter().any(&is) || (cookies && (is(&"set-cookie") || is(&"date")))
             });
         }
     }
@@ -195,7 +214,8 @@ impl PageRecord {
                     j.raw_word_count = 0;
                 }
             }
-            Item::Readability => self.audit.reading_ease = None,
+            Item::Readability => (self.audit.reading_ease, self.audit.sentences, self.audit.words_per_sentence) = (None, 0, None),
+            Item::TextRatio => self.audit.text_ratio = None,
             Item::Hash => self.hash = 0,
             Item::PageSize => (self.size_bytes, self.transferred_bytes, self.page_weight) = (0, None, None),
             Item::Forms => self.insecure_form = false,
@@ -205,7 +225,11 @@ impl PageRecord {
                 a.x_cards.clear();
                 (a.og_image_url, a.x_image_url) = (None, None);
             }
-            Item::Accessibility => self.audit.a11y.clear(),
+            Item::Accessibility => {
+                let a = &mut self.audit;
+                a.a11y.clear();
+                a.a11y_passed.clear();
+            }
             Item::ResponseTime => self.response_time_ms = 0,
             Item::LastModified => self.last_modified = None,
             Item::MetaRobots => {
@@ -242,6 +266,7 @@ pub const GROUPS: [(&str, &[Item]); 4] = [
             Item::Indexability,
             Item::WordCount,
             Item::Readability,
+            Item::TextRatio,
             Item::Hash,
             Item::PageSize,
             Item::Forms,
@@ -288,7 +313,15 @@ mod tests {
         r.leave_out(&GROUPS.iter().flat_map(|g| g.1).copied().collect());
         assert_eq!(found(&r), [false; 4]);
         assert!(matches(TabId::PageTitles, FilterId::All, &r, &a, &t), "the page itself is still listed");
-        for c in [Column::Size, Column::WordCount, Column::ResponseTime, Column::Indexability, Column::Title1Length, Column::HtmlTitle, Column::Hash] {
+        for c in [
+            Column::Size,
+            Column::WordCount,
+            Column::ResponseTime,
+            Column::Indexability,
+            Column::Nth(Many::Title, crate::columns::Part::Length, 0),
+            Column::HtmlTitle,
+            Column::Hash,
+        ] {
             assert_eq!(c.value(&r, &a), "", "{c:?}");
         }
         assert_eq!((r.html(), r.source.as_ref(), r.cookies().len(), r.shown_headers().len()), (None, None, 0, 0));
